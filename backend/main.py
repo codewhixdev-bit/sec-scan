@@ -1,4 +1,3 @@
-import os
 import re
 
 from fastapi import FastAPI
@@ -8,6 +7,10 @@ from pydantic import BaseModel, field_validator
 from app.services.scan_service import run_scan
 
 
+# ==================================================
+# FASTAPI APP
+# ==================================================
+
 app = FastAPI(
     title="SEC//SCAN API",
     description="Domain security diagnostic API",
@@ -15,35 +18,29 @@ app = FastAPI(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # CORS
-# --------------------------------------------------
-
-allowed_origins = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "https://sec-scan-iota.vercel.app",
-]
-
-# Add production frontend URL from environment variable
-frontend_url = os.getenv("FRONTEND_URL")
-
-if frontend_url:
-    allowed_origins.append(frontend_url)
-
+# ==================================================
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
+    allow_origins=[
+        # Local development
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+
+        # Production frontend
+        "https://sec-scan-iota.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# --------------------------------------------------
-# Request model
-# --------------------------------------------------
+# ==================================================
+# REQUEST MODEL
+# ==================================================
 
 class ScanRequest(BaseModel):
     domain: str
@@ -58,16 +55,19 @@ class ScanRequest(BaseModel):
                 "Domain cannot be empty"
             )
 
+        # Reject full URLs
         if "://" in value:
             raise ValueError(
                 "Enter a domain, not a URL"
             )
 
+        # Reject paths
         if "/" in value:
             raise ValueError(
                 "Domain cannot contain a path"
             )
 
+        # Basic domain validation
         domain_pattern = (
             r"^(?=.{1,253}$)"
             r"([a-z0-9]"
@@ -75,7 +75,10 @@ class ScanRequest(BaseModel):
             r"[a-z]{2,63}$"
         )
 
-        if not re.match(domain_pattern, value):
+        if not re.match(
+            domain_pattern,
+            value,
+        ):
             raise ValueError(
                 "Invalid domain name"
             )
@@ -83,9 +86,9 @@ class ScanRequest(BaseModel):
         return value
 
 
-# --------------------------------------------------
-# Routes
-# --------------------------------------------------
+# ==================================================
+# ROUTES
+# ==================================================
 
 @app.get("/")
 def home():
@@ -107,4 +110,6 @@ def create_scan(request: ScanRequest):
     Run a complete SEC//SCAN security scan.
     """
 
-    return run_scan(request.domain)
+    return run_scan(
+        request.domain
+    )
