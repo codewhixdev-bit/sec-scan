@@ -4,6 +4,8 @@ import re
 import socket
 from dataclasses import dataclass
 
+from fastapi import Request
+
 DOMAIN_PATTERN = re.compile(
     r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
 )
@@ -17,9 +19,19 @@ BLOCKED_HOSTNAMES = {
 
 BLOCKED_TLDS = (".local", ".internal", ".localhost", ".arpa", ".home", ".lan")
 
+BLOCKED_SUFFIXES = (
+    ".gov",
+    ".mil",
+    ".onion",
+    ".local",
+    ".internal",
+    "codewhix.lol",
+    "onrender.com",
+)
+
 
 class SSRFBlockedError(ValueError):
-    """Raised when a domain or resolved IP targets an internal/unsafe network."""
+    """Raised when a domain or resolved IP targets an internal/unsafe/blocked network."""
 
 
 @dataclass
@@ -31,6 +43,51 @@ class DomainResolution:
     @property
     def all_ips(self) -> list[str]:
         return self.ipv4 + self.ipv6
+
+
+def _parse_valid_ip(raw: str) -> str | None:
+    cleaned = raw.strip().split("%")[0]
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+
+def get_client_ip(request: Request) -> str:
+    """
+    Extract the trusted client IP safely behind Cloudflare / Render reverse proxies:
+    1. Prefer CF-Connecting-IP when present and valid.
+    2. Otherwise scan X-Forwarded-For from right to left to avoid client-spoofed left entries,
+       skipping private/internal proxy hops if a public client IP exists further left.
+    3. Fall back to request.client.host.
+    """
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip:
+        parsed = _parse_valid_ip(cf_ip)
+        if parsed:
+            return parsed
+
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        candidates = [_parse_valid_ip(part) for part in xff.split(",")]
+        valid_ips = [ip for ip in candidates if ip is not None]
+        if valid_ips:
+            # Walk right-to-left: pick the rightmost non-private/global IP (real client
+            # before internal proxy hops, ignoring any spoofed entries on the far left).
+            for ip_str in reversed(valid_ips):
+                if is_public_ip(ip_str):
+                    return ip_str
+            return valid_ips[-1]
+
+    if request.client and request.client.host:
+        parsed_client = _parse_valid_ip(request.client.host)
+        if parsed_client:
+            return parsed_client
+        return request.client.host
+
+    return "unknown"
 
 
 def validate_domain_syntax(raw_domain: str) -> str:
@@ -49,13 +106,35 @@ def validate_domain_syntax(raw_domain: str) -> str:
     if ":" in value:
         raise ValueError("Domain cannot contain a port")
 
-    if value in BLOCKED_HOSTNAMES or any(value.endswith(tld) for tld in BLOCKED_TLDS):
-        raise ValueError("Internal or reserved domain names are not allowed")
-
     if not DOMAIN_PATTERN.match(value):
         raise ValueError("Invalid domain name")
 
     return value
+
+
+def check_blocked_domain(domain: str) -> None:
+    """
+    Enforce the domain denylist (.gov, .mil, .onion, .local, .internal,
+    codewhix.lol, onrender.com, and localhost). Raises SSRFBlockedError (HTTP 400).
+    """
+    normalized = domain.strip().lower().rstrip(".")
+
+    if normalized in BLOCKED_HOSTNAMES or any(
+        normalized.endswith(tld) for tld in BLOCKED_TLDS
+    ):
+        raise SSRFBlockedError(f"Blocked internal or reserved domain: {normalized}")
+
+    for suffix in BLOCKED_SUFFIXES:
+        if suffix.startswith("."):
+            if normalized.endswith(suffix):
+                raise SSRFBlockedError(
+                    f"Scanning targets ending in '{suffix}' is not permitted"
+                )
+        else:
+            if normalized == suffix or normalized.endswith(f".{suffix}"):
+                raise SSRFBlockedError(
+                    f"Scanning targets under '{suffix}' is not permitted"
+                )
 
 
 def is_public_ip(ip_str: str) -> bool:
@@ -75,7 +154,6 @@ def is_public_ip(ip_str: str) -> bool:
     ):
         return False
 
-    # Extra explicit check for IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         return is_public_ip(str(addr.ipv4_mapped))
 
@@ -84,22 +162,20 @@ def is_public_ip(ip_str: str) -> bool:
 
 def resolve_and_validate_host_sync(hostname: str) -> DomainResolution:
     """
-    Resolve a hostname via system DNS and verify every returned IP is public.
-    Raises SSRFBlockedError if any resolved IP is private/internal/unsafe.
+    Check domain denylist, resolve a hostname via DNS, and verify every returned IP is public.
+    Raises SSRFBlockedError if blocked or if any resolved IP is non-public.
     """
     normalized = hostname.strip().lower().rstrip(".")
 
-    # Reject raw IP literals directly
     try:
         ipaddress.ip_address(normalized)
-        raise SSRFBlockedError("Direct IP addresses are not permitted; enter a domain name")
+        raise SSRFBlockedError(
+            "Direct IP addresses are not permitted; enter a domain name"
+        )
     except ValueError:
         pass
 
-    if normalized in BLOCKED_HOSTNAMES or any(
-        normalized.endswith(tld) for tld in BLOCKED_TLDS
-    ):
-        raise SSRFBlockedError(f"Blocked internal hostname: {normalized}")
+    check_blocked_domain(normalized)
 
     try:
         infos = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
@@ -110,9 +186,7 @@ def resolve_and_validate_host_sync(hostname: str) -> DomainResolution:
     ipv6: list[str] = []
 
     for info in infos:
-        ip_str = info[4][0]
-        # Strip IPv6 zone IDs if any
-        ip_clean = ip_str.split("%")[0]
+        ip_clean = info[4][0].split("%")[0]
         if not is_public_ip(ip_clean):
             raise SSRFBlockedError(
                 f"Target '{normalized}' resolved to a non-public IP address and was blocked"

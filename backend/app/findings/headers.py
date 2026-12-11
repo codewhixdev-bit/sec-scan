@@ -438,4 +438,119 @@ def interpret_headers(result: dict) -> list[dict]:
             "evidence": {"disclosure": disclosure, "cdn_waf": cdn},
         })
 
+    # 10. CORS Policy Audit (Informational)
+    cors = result.get("cors", {})
+    acao = (cors.get("access_control_allow_origin") or "").strip()
+    acac = (cors.get("access_control_allow_credentials") or "").strip()
+    acao_low = acao.lower()
+    acac_true = acac.lower() == "true"
+    origin_sent = cors.get("origin_sent", "https://untrusted-origin.example")
+    has_sensitive = bool(cors.get("has_sensitive_context"))
+    cors_telemetry = {
+        "origin_sent": origin_sent,
+        "access_control_allow_origin": acao or None,
+        "access_control_allow_credentials": acac or None,
+        "has_sensitive_context": has_sensitive,
+        "raw_headers": cors.get("raw_headers", {}),
+    }
+
+    if acao_low == origin_sent.lower() and acac_true:
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "CORS reflects arbitrary origins with credentials enabled",
+            "severity": "critical",
+            "status": "CRITICAL",
+            "summary": (
+                f"Access-Control-Allow-Origin reflected '{origin_sent}' alongside "
+                "Access-Control-Allow-Credentials: true."
+            ),
+            "why_it_matters": (
+                "Any malicious website can make authenticated cross-origin requests and read "
+                "sensitive user data or CSRF tokens from victims' browsers."
+            ),
+            "recommendation": "Validate Origin against an explicit server-side allowlist; never reflect arbitrary origins with credentials.",
+            "remediation": "Validate Origin against an explicit server-side allowlist; never reflect arbitrary origins with credentials.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "STRICT CORS ALLOWLIST",
+                "code": "Access-Control-Allow-Origin: https://your-trusted-app.com\nVary: Origin",
+            },
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+    elif acao_low == "*" and acac_true:
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "CORS combines wildcard '*' with Allow-Credentials: true",
+            "severity": "critical",
+            "status": "CRITICAL",
+            "summary": "Server returned Access-Control-Allow-Origin: * together with Access-Control-Allow-Credentials: true.",
+            "why_it_matters": "Indicates a broken or unsafe credentialed cross-origin configuration.",
+            "recommendation": "Remove Access-Control-Allow-Credentials or replace '*' with an explicit trusted origin.",
+            "remediation": "Remove Access-Control-Allow-Credentials or replace '*' with an explicit trusted origin.",
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+    elif acao_low == origin_sent.lower():
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "CORS reflects untrusted Origin header",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": f"Access-Control-Allow-Origin dynamically reflected '{origin_sent}'.",
+            "why_it_matters": "Dynamic origin reflection without an allowlist can expose internal or user-specific responses if credentials are ever enabled.",
+            "recommendation": "Restrict Access-Control-Allow-Origin to explicit trusted origins and send Vary: Origin.",
+            "remediation": "Restrict Access-Control-Allow-Origin to explicit trusted origins and send Vary: Origin.",
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+    elif acao_low == "*" and has_sensitive:
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "Wildcard CORS ('*') exposed on sensitive/stateful response",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": "Access-Control-Allow-Origin: * was returned alongside cookies, auth, or private cache headers.",
+            "why_it_matters": "Permitting any origin to read responses from stateful or private endpoints risks data exposure.",
+            "recommendation": "Scope Access-Control-Allow-Origin to specific trusted origins on authenticated or cookie-setting routes.",
+            "remediation": "Scope Access-Control-Allow-Origin to specific trusted origins on authenticated or cookie-setting routes.",
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+    elif acao_low == "*":
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "Public wildcard CORS ('*') configured",
+            "severity": "info",
+            "status": "INFO",
+            "summary": "Access-Control-Allow-Origin: * is enabled on a stateless public response without credentials.",
+            "why_it_matters": "Safe for purely public read-only assets, but ensure authenticated APIs do not inherit wildcard CORS.",
+            "recommendation": "Keep wildcard CORS restricted strictly to public, unauthenticated resources.",
+            "remediation": "Keep wildcard CORS restricted strictly to public, unauthenticated resources.",
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+    else:
+        findings.append({
+            "id": "cors_audit",
+            "category": "browser_defense",
+            "title": "CORS policy restricts untrusted origins",
+            "severity": "info",
+            "status": "SECURE",
+            "summary": (
+                f"Untrusted origin '{origin_sent}' was not reflected"
+                + (f" (ACAO: {acao})." if acao else " (no Access-Control-Allow-Origin returned).")
+            ),
+            "why_it_matters": "Restrictive CORS prevents unauthorized websites from reading cross-origin responses.",
+            "recommendation": "Maintain strict origin allowlists across all API and application endpoints.",
+            "remediation": "Maintain strict origin allowlists across all API and application endpoints.",
+            "evidence": cors_telemetry,
+            "raw_telemetry": cors_telemetry,
+        })
+
     return findings

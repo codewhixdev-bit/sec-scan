@@ -1,42 +1,38 @@
-import time
-from collections import OrderedDict
-from threading import Lock
+import json
 from typing import Any
+
+from app.core.store import KeyValueStore
+
+SCAN_CACHE_TTL_SECONDS = 600
 
 
 class ScanCache:
-    """Thread-safe in-memory TTL cache for completed domain scan results."""
+    """Async scan result cache backed by Upstash Redis or in-memory TTL store."""
 
-    def __init__(self, ttl_seconds: int = 600, max_entries: int = 200) -> None:
+    def __init__(
+        self,
+        store: KeyValueStore,
+        ttl_seconds: int = SCAN_CACHE_TTL_SECONDS,
+    ) -> None:
+        self.store = store
         self.ttl_seconds = ttl_seconds
-        self.max_entries = max_entries
-        self._store: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
-        self._lock = Lock()
 
-    def get(self, domain: str) -> dict[str, Any] | None:
-        now = time.monotonic()
-        with self._lock:
-            entry = self._store.get(domain)
-            if entry is None:
-                return None
+    def _key(self, domain: str) -> str:
+        return f"scan:{domain}"
 
-            expires_at, payload = entry
-            if now >= expires_at:
-                del self._store[domain]
-                return None
+    async def get(self, domain: str) -> dict[str, Any] | None:
+        raw = await self.store.get(self._key(domain))
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (json.JSONDecodeError, TypeError):
+            return None
 
-            self._store.move_to_end(domain)
-            return payload
-
-    def set(self, domain: str, payload: dict[str, Any]) -> None:
-        now = time.monotonic()
-        with self._lock:
-            if domain in self._store:
-                self._store.move_to_end(domain)
-            self._store[domain] = (now + self.ttl_seconds, payload)
-            while len(self._store) > self.max_entries:
-                self._store.popitem(last=False)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._store.clear()
+    async def set(self, domain: str, payload: dict[str, Any]) -> None:
+        await self.store.set(
+            self._key(domain),
+            json.dumps(payload),
+            ex=self.ttl_seconds,
+        )

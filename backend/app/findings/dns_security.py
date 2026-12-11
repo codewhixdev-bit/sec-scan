@@ -94,3 +94,106 @@ def interpret_caa(result: dict) -> dict:
         },
         "evidence": evidence,
     }
+
+
+def interpret_subdomain_takeover(result: dict) -> dict:
+    """Convert dangling CNAME / subdomain takeover probe results into a finding."""
+    vulnerable = result.get("vulnerable", [])
+    cloud_targets = result.get("cloud_targets", [])
+    cnames = result.get("cnames", {})
+    telemetry = {
+        "hosts_checked": result.get("hosts_checked", []),
+        "cnames": cnames,
+        "cloud_targets": cloud_targets,
+        "vulnerable": vulnerable,
+    }
+
+    if vulnerable:
+        first = vulnerable[0]
+        return {
+            "id": "subdomain_takeover",
+            "category": "dns_security",
+            "title": f"Potential subdomain takeover on {first['host']} ({first['provider']})",
+            "severity": "critical",
+            "status": "CRITICAL",
+            "summary": (
+                f"{first['host']} points via CNAME to {first['cname']} ({first['provider']}), "
+                "which returned an unclaimed-resource fingerprint."
+            ),
+            "why_it_matters": (
+                "An attacker can register the unclaimed cloud app/bucket and serve malicious content "
+                "or steal cookies on your domain."
+            ),
+            "recommendation": (
+                f"Immediately remove the dangling CNAME record for {first['host']} or re-claim the "
+                f"{first['provider']} resource."
+            ),
+            "remediation": (
+                f"Immediately remove the dangling CNAME record for {first['host']} or re-claim the "
+                f"{first['provider']} resource."
+            ),
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    return {
+        "id": "subdomain_takeover",
+        "category": "dns_security",
+        "title": "No dangling cloud CNAMEs detected",
+        "severity": "info",
+        "status": "SECURE",
+        "summary": (
+            f"Checked CNAMEs on {', '.join(result.get('hosts_checked', []))}; "
+            + (
+                f"verified {len(cloud_targets)} active cloud CNAME target(s) with no unclaimed fingerprint."
+                if cloud_targets
+                else "no dangling cloud service CNAMEs found."
+            )
+        ),
+        "why_it_matters": "Removing unused DNS CNAMEs prevents attackers from claiming abandoned third-party endpoints.",
+        "recommendation": "Audit DNS CNAME records whenever decommissioning external hosting or SaaS apps.",
+        "remediation": "Audit DNS CNAME records whenever decommissioning external hosting or SaaS apps.",
+        "evidence": telemetry,
+        "raw_telemetry": telemetry,
+    }
+
+
+def interpret_ct_logs(result: dict) -> dict:
+    """Convert crt.sh Certificate Transparency log intel into an informational finding."""
+    subdomains = result.get("subdomains", [])
+    wildcards = result.get("wildcards", [])
+    issuers = result.get("issuers", [])
+    available = result.get("available", False)
+
+    if not available:
+        return {
+            "id": "ct_logs",
+            "category": "dns_security",
+            "title": "Certificate Transparency lookup unavailable",
+            "severity": "info",
+            "status": "INFO",
+            "summary": result.get("error") or "crt.sh did not return CT log entries within 3.0s.",
+            "why_it_matters": "CT logs reveal historical and active certificates issued for your domain and subdomains.",
+            "recommendation": "Review your domain's CT logs periodically to detect unexpected certificate issuance.",
+            "remediation": "Review your domain's CT logs periodically to detect unexpected certificate issuance.",
+            "evidence": result,
+            "raw_telemetry": result,
+        }
+
+    return {
+        "id": "ct_logs",
+        "category": "dns_security",
+        "title": f"Certificate Transparency intel ({len(subdomains)} subdomain(s), {len(issuers)} CA(s))",
+        "severity": "info",
+        "status": "INFO",
+        "summary": (
+            f"Observed {result.get('total_certs_observed', 0)} CT log entries: "
+            f"{len(subdomains)} unique subdomain(s), {len(wildcards)} wildcard(s), "
+            f"CAs: {', '.join(issuers[:5]) if issuers else 'none parsed'}."
+        ),
+        "why_it_matters": "Public CT logs expose subdomain footprints and show whether unauthorized CAs have issued certificates.",
+        "recommendation": "Monitor CT logs alongside CAA records to catch rogue certificate issuance early.",
+        "remediation": "Monitor CT logs alongside CAA records to catch rogue certificate issuance early.",
+        "evidence": result,
+        "raw_telemetry": result,
+    }

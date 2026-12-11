@@ -26,6 +26,12 @@ CATEGORY_LABELS = {
     "exposure": "Exposure & Content",
 }
 
+SEVERITY_TO_STATUS = {
+    "critical": "CRITICAL",
+    "warning": "WARNING",
+    "info": "SECURE",
+}
+
 
 def points_for_severity(check_id: str, severity: str | None) -> float:
     """
@@ -53,28 +59,49 @@ def update_summary(severity: str | None, counters: dict) -> None:
         counters["not_checked"] += 1
 
 
+def _normalize_finding(finding: dict) -> dict:
+    """Ensure every finding includes both UI keys and unified status/remediation/raw_telemetry."""
+    severity = finding.get("severity", "info")
+    if "status" not in finding:
+        finding["status"] = SEVERITY_TO_STATUS.get(severity, "INFO")
+    if "remediation" not in finding and "recommendation" in finding:
+        finding["remediation"] = finding["recommendation"]
+    if "raw_telemetry" not in finding and "evidence" in finding:
+        finding["raw_telemetry"] = finding["evidence"]
+    return finding
+
+
 def _collect_findings(checks: dict) -> list[dict]:
     """Flatten single and list findings from checks in deterministic order."""
     collected: list[dict] = []
 
     ordered_single = ["https", "tls"]
     ordered_multi = ["headers", "content", "exposure"]
-    ordered_dns = ["spf", "dmarc", "email_transport", "dnssec", "caa"]
+    ordered_dns = [
+        "spf",
+        "dmarc",
+        "dkim",
+        "email_transport",
+        "dnssec",
+        "caa",
+        "subdomain_takeover",
+        "ct_logs",
+    ]
 
     for key in ordered_single:
         block = checks.get(key)
         if block and block.get("finding"):
-            collected.append(block["finding"])
+            collected.append(_normalize_finding(block["finding"]))
 
     for key in ordered_multi:
         block = checks.get(key)
         if block and block.get("findings"):
-            collected.extend(block["findings"])
+            collected.extend(_normalize_finding(f) for f in block["findings"])
 
     for key in ordered_dns:
         block = checks.get(key)
         if block and block.get("finding"):
-            collected.append(block["finding"])
+            collected.append(_normalize_finding(block["finding"]))
 
     return collected
 
@@ -82,7 +109,8 @@ def _collect_findings(checks: dict) -> list[dict]:
 def calculate_score(checks: dict) -> dict:
     """
     Calculate the 0-100 security score, summary counters, and per-category scores.
-    Informational checks (dnssec, caa, email_transport, cross_origin,
+    Informational checks (cors_audit, dkim, subdomain_takeover, ct_logs,
+    well_known_discovery, tech_stack, dnssec, caa, email_transport, cross_origin,
     info_disclosure, sri, security_txt) affect summary counts but have weight 0.
     """
     findings = _collect_findings(checks)
@@ -127,7 +155,6 @@ def calculate_score(checks: dict) -> dict:
                 category_stats[cat]["earned"] += pts
                 category_stats[cat]["possible"] += CHECK_WEIGHTS[fid]
 
-    # Count any scored check that didn't emit a finding as not_checked
     for check_id in CHECK_WEIGHTS:
         if check_id not in seen_scored:
             counters["not_checked"] += 1

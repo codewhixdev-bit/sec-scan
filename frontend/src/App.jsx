@@ -1,24 +1,34 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import "./App.css";
+import TurnstileWidget from "./components/TurnstileWidget";
 import {
   downloadJsonReport,
   downloadMarkdownReport,
 } from "./utils/exportReport";
+import { getRemediationPresets } from "./utils/remediationPresets";
+import {
+  buildExecutiveSummary,
+  buildRedirectWaterfall,
+  getGradeTone,
+  getLetterGrade,
+} from "./utils/scanInsights";
 
 const API_URL =
   import.meta.env.VITE_API_URL || "https://sec-scan-api.onrender.com";
+const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY || "";
 
 const HISTORY_KEY = "sec_scan_history_v2";
+const QUOTA_KEY = "sec_scan_quota_v1";
 const MAX_HISTORY = 10;
 
 const DEFAULT_PIPELINE_STEPS = [
   { id: "dns_ssrf", label: "RESOLVING TARGET & VERIFYING NETWORK BOUNDARY", status: "waiting" },
   { id: "transport", label: "CHECKING HTTPS REDIRECTS & TLS CERTIFICATE", status: "waiting" },
-  { id: "headers", label: "ANALYZING SECURITY HEADERS, COOKIES & FINGERPRINT", status: "waiting" },
-  { id: "content", label: "INSPECTING HTML MIXED CONTENT & SRI", status: "waiting" },
-  { id: "exposure", label: "PROBING SECURITY.TXT & DOTFILE EXPOSURES", status: "waiting" },
-  { id: "email", label: "VERIFYING MX, SPF, DMARC, MTA-STS & BIMI", status: "waiting" },
-  { id: "dns_sec", label: "INSPECTING DNSSEC, CAA & RDAP INTELLIGENCE", status: "waiting" },
+  { id: "headers", label: "ANALYZING HEADERS, CORS, COOKIES & FINGERPRINT", status: "waiting" },
+  { id: "content", label: "INSPECTING HTML MIXED CONTENT, SRI & TECH STACK", status: "waiting" },
+  { id: "exposure", label: "PROBING SECURITY.TXT, WELL-KNOWN & DOTFILES", status: "waiting" },
+  { id: "email", label: "VERIFYING MX, SPF, DMARC, DKIM & MTA-STS", status: "waiting" },
+  { id: "dns_sec", label: "INSPECTING DNSSEC, CAA, TAKEOVER & CT LOGS", status: "waiting" },
 ];
 
 const CATEGORY_TABS = [
@@ -36,6 +46,14 @@ const SEVERITY_FILTERS = [
   { id: "warning", label: "WARNING" },
   { id: "info", label: "SECURE" },
 ];
+
+function getInitialSharedDomain() {
+  try {
+    return new URLSearchParams(window.location.search).get("domain") || "";
+  } catch {
+    return "";
+  }
+}
 
 function loadHistory() {
   try {
@@ -57,11 +75,31 @@ function saveToHistory(result) {
   }
 }
 
-function getInitialSharedDomain() {
+function loadQuota() {
+  const fallback = { remaining: 8, limit: 8, resetAt: null };
   try {
-    return new URLSearchParams(window.location.search).get("domain") || "";
+    const raw = localStorage.getItem(QUOTA_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (parsed.resetAt && Date.now() > parsed.resetAt * 1000) {
+      return fallback;
+    }
+    return {
+      remaining:
+        typeof parsed.remaining === "number" ? parsed.remaining : fallback.remaining,
+      limit: typeof parsed.limit === "number" ? parsed.limit : fallback.limit,
+      resetAt: parsed.resetAt || null,
+    };
   } catch {
-    return "";
+    return fallback;
+  }
+}
+
+function saveQuota(quota) {
+  try {
+    localStorage.setItem(QUOTA_KEY, JSON.stringify(quota));
+  } catch {
+    // ignore storage failures
   }
 }
 
@@ -71,12 +109,20 @@ function App() {
   const [scanResult, setScanResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [rateLimitBanner, setRateLimitBanner] = useState(null);
   const [pipelineSteps, setPipelineSteps] = useState(DEFAULT_PIPELINE_STEPS);
+
+  const [engineStatus, setEngineStatus] = useState("waking");
+  const [quota, setQuota] = useState(() => loadQuota());
+
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedTelemetry, setExpandedTelemetry] = useState({});
+  const [activeStackTab, setActiveStackTab] = useState({});
   const [copiedId, setCopiedId] = useState(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
@@ -84,7 +130,36 @@ function App() {
   const [compareSelection, setCompareSelection] = useState([]);
   const [compareMode, setCompareMode] = useState(false);
 
-  const eventSourceRef = useRef(null);
+  const abortControllerRef = useRef(null);
+
+  // Silent cold-start /health wake-up ping
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_URL}/health`)
+      .then((res) => {
+        if (!active) return;
+        setEngineStatus(res.ok ? "online" : "offline");
+      })
+      .catch(() => {
+        if (active) setEngineStatus("offline");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Countdown timer for 429 Retry-After banner
+  useEffect(() => {
+    if (!rateLimitBanner || rateLimitBanner.retryAfter <= 0) return undefined;
+    const id = setInterval(() => {
+      setRateLimitBanner((prev) => {
+        if (!prev) return null;
+        if (prev.retryAfter <= 1) return null;
+        return { ...prev, retryAfter: prev.retryAfter - 1 };
+      });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [rateLimitBanner]);
 
   const syncUrlDomain = (targetDomain) => {
     const url = new URL(window.location.href);
@@ -96,8 +171,27 @@ function App() {
     window.history.replaceState({}, "", url.toString());
   };
 
+  const syncQuotaFromHeaders = (headers) => {
+    const remRaw = headers.get("X-RateLimit-Remaining");
+    const limRaw = headers.get("X-RateLimit-Limit");
+    const resetRaw = headers.get("X-RateLimit-Reset");
+    if (remRaw === null && limRaw === null) return;
+
+    setQuota((prev) => {
+      const next = {
+        remaining: remRaw !== null ? Number(remRaw) : prev.remaining,
+        limit: limRaw !== null ? Number(limRaw) : prev.limit,
+        resetAt: resetRaw !== null ? Number(resetRaw) : prev.resetAt,
+      };
+      saveQuota(next);
+      return next;
+    });
+  };
+
   const finalizeResult = (data) => {
     setScanResult(data);
+    setEngineStatus("online");
+    setRateLimitBanner(null);
     setCompareMode(false);
     setCategoryFilter("all");
     setSeverityFilter("all");
@@ -110,21 +204,142 @@ function App() {
     }
   };
 
-  const fallbackPostScan = async (targetDomain, refresh) => {
+  const handleHttpError = async (response) => {
+    syncQuotaFromHeaders(response.headers);
+    let detail = "SCAN FAILED";
+    try {
+      const errBody = await response.json();
+      detail =
+        typeof errBody.detail === "string"
+          ? errBody.detail
+          : errBody.detail?.[0]?.msg || detail;
+    } catch {
+      // ignore non-json error body
+    }
+
+    if (response.status === 429) {
+      const retryRaw = Number(response.headers.get("Retry-After") || 60);
+      setRateLimitBanner({
+        retryAfter: Number.isFinite(retryRaw) && retryRaw > 0 ? retryRaw : 60,
+        message: detail,
+      });
+      throw new Error(detail);
+    }
+
+    throw new Error(detail);
+  };
+
+  const fallbackPostScan = async (targetDomain, refresh, tokenToSend, signal) => {
     const response = await fetch(`${API_URL}/api/scans`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domain: targetDomain, refresh }),
+      signal,
+      body: JSON.stringify({
+        domain: targetDomain,
+        refresh,
+        turnstile_token: tokenToSend || null,
+      }),
     });
-    const data = await response.json();
+
     if (!response.ok) {
-      throw new Error(
-        typeof data.detail === "string"
-          ? data.detail
-          : data.detail?.[0]?.msg || "SCAN FAILED"
-      );
+      await handleHttpError(response);
     }
+
+    syncQuotaFromHeaders(response.headers);
+    const data = await response.json();
     finalizeResult(data);
+  };
+
+  const streamScanViaFetch = async (
+    targetDomain,
+    refresh,
+    tokenToSend,
+    signal
+  ) => {
+    const params = new URLSearchParams({
+      domain: targetDomain,
+      refresh: refresh ? "true" : "false",
+    });
+    if (tokenToSend) {
+      params.set("token", tokenToSend);
+    }
+
+    const response = await fetch(`${API_URL}/api/scans/stream?${params.toString()}`, {
+      method: "GET",
+      signal,
+    });
+
+    if (!response.ok) {
+      await handleHttpError(response);
+    }
+
+    syncQuotaFromHeaders(response.headers);
+
+    if (!response.body) {
+      throw new Error("STREAM_FALLBACK");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let completed = false;
+
+    const processEventBlock = (block) => {
+      const lines = block.split(/\r?\n/);
+      let eventType = "message";
+      const dataLines = [];
+
+      for (const line of lines) {
+        if (line.startsWith("event:")) {
+          eventType = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      if (!dataLines.length) return;
+      const payload = JSON.parse(dataLines.join("\n"));
+
+      if (eventType === "init" && Array.isArray(payload.steps)) {
+        setPipelineSteps(
+          payload.steps.map((s) => ({ ...s, status: "waiting" }))
+        );
+      } else if (eventType === "step") {
+        setPipelineSteps((prev) =>
+          prev.map((step) =>
+            step.id === payload.id ? { ...step, status: payload.status } : step
+          )
+        );
+      } else if (eventType === "complete") {
+        completed = true;
+        finalizeResult(payload);
+      } else if (eventType === "scan_error") {
+        throw new Error(payload.message || "SCAN FAILED");
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || "";
+
+      for (const part of parts) {
+        if (part.trim()) {
+          processEventBlock(part);
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      processEventBlock(buffer);
+    }
+
+    if (!completed) {
+      throw new Error("STREAM_FALLBACK");
+    }
   };
 
   const runDomainScan = async (rawTarget, refresh = false) => {
@@ -134,118 +349,63 @@ function App() {
       return;
     }
 
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
+      setError("PLEASE COMPLETE THE TURNSTILE VERIFICATION FIRST");
+      return;
     }
 
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const tokenForRun = turnstileToken;
     setLoading(true);
     setError("");
+    setRateLimitBanner(null);
     setScanResult(null);
     setCompareMode(false);
     setPipelineSteps(
       DEFAULT_PIPELINE_STEPS.map((s) => ({ ...s, status: "waiting" }))
     );
 
-    const streamUrl = `${API_URL}/api/scans/stream?domain=${encodeURIComponent(
-      clean
-    )}&refresh=${refresh ? "true" : "false"}`;
-
-    let receivedEvent = false;
-
     try {
-      await new Promise((resolve, reject) => {
-        const es = new EventSource(streamUrl);
-        eventSourceRef.current = es;
-
-        es.addEventListener("init", (evt) => {
-          receivedEvent = true;
-          try {
-            const payload = JSON.parse(evt.data);
-            if (Array.isArray(payload.steps)) {
-              setPipelineSteps(
-                payload.steps.map((s) => ({ ...s, status: "waiting" }))
-              );
-            }
-          } catch {
-            // ignore parse issue
-          }
-        });
-
-        es.addEventListener("step", (evt) => {
-          receivedEvent = true;
-          try {
-            const payload = JSON.parse(evt.data);
-            setPipelineSteps((prev) =>
-              prev.map((step) =>
-                step.id === payload.id
-                  ? { ...step, status: payload.status }
-                  : step
-              )
-            );
-          } catch {
-            // ignore
-          }
-        });
-
-        es.addEventListener("complete", (evt) => {
-          receivedEvent = true;
-          es.close();
-          eventSourceRef.current = null;
-          const data = JSON.parse(evt.data);
-          finalizeResult(data);
-          resolve();
-        });
-
-        es.addEventListener("scan_error", (evt) => {
-          receivedEvent = true;
-          es.close();
-          eventSourceRef.current = null;
-          const payload = JSON.parse(evt.data);
-          reject(new Error(payload.message || "SCAN FAILED"));
-        });
-
-        es.onerror = () => {
-          es.close();
-          eventSourceRef.current = null;
-          if (!receivedEvent) {
-            reject(new Error("STREAM_FALLBACK"));
-          } else {
-            reject(new Error("STREAM INTERRUPTED"));
-          }
-        };
-      });
-    } catch (err) {
-      if (err.message === "STREAM_FALLBACK") {
-        try {
-          await fallbackPostScan(clean, refresh);
-        } catch (postErr) {
-          setError(
-            postErr.message?.toUpperCase() ||
-              "COULD NOT CONNECT TO SECURITY ENGINE"
-          );
+      try {
+        await streamScanViaFetch(clean, refresh, tokenForRun, controller.signal);
+      } catch (streamErr) {
+        if (streamErr.message === "STREAM_FALLBACK") {
+          await fallbackPostScan(clean, refresh, tokenForRun, controller.signal);
+        } else {
+          throw streamErr;
         }
-      } else {
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
         setError(
           err.message?.toUpperCase() || "COULD NOT CONNECT TO SECURITY ENGINE"
         );
       }
     } finally {
       setLoading(false);
+      if (TURNSTILE_SITE_KEY) {
+        setTurnstileToken("");
+        setTurnstileResetKey((k) => k + 1);
+      }
     }
   };
 
   useEffect(() => {
     let timerId;
-    if (initialSharedDomain) {
+    if (initialSharedDomain && !TURNSTILE_SITE_KEY) {
       timerId = setTimeout(() => {
         runDomainScan(initialSharedDomain, false);
       }, 0);
     }
     return () => {
       if (timerId) clearTimeout(timerId);
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -256,9 +416,10 @@ function App() {
     runDomainScan(domain, false);
   };
 
-  const getSeverityLabel = (severity) => {
-    if (severity === "critical") return "CRITICAL";
-    if (severity === "warning") return "WARNING";
+  const getSeverityLabel = (finding) => {
+    if (finding.status) return finding.status;
+    if (finding.severity === "critical") return "CRITICAL";
+    if (finding.severity === "warning") return "WARNING";
     return "SECURE";
   };
 
@@ -279,6 +440,7 @@ function App() {
     setScanResult(null);
     setCompareMode(false);
     setError("");
+    setRateLimitBanner(null);
     setDomain("");
     syncUrlDomain("");
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -346,12 +508,28 @@ function App() {
         return false;
       }
       if (q) {
-        const hay = `${f.title} ${f.summary} ${f.recommendation}`.toLowerCase();
+        const hay = `${f.title} ${f.summary} ${
+          f.recommendation || f.remediation || ""
+        }`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [scanResult, categoryFilter, severityFilter, searchQuery]);
+
+  const executiveSummary = useMemo(
+    () => buildExecutiveSummary(scanResult),
+    [scanResult]
+  );
+
+  const redirectWaterfall = useMemo(
+    () => buildRedirectWaterfall(scanResult),
+    [scanResult]
+  );
+
+  const showWaterfall =
+    redirectWaterfall.length > 0 &&
+    (categoryFilter === "all" || categoryFilter === "transport");
 
   return (
     <div className="app">
@@ -361,7 +539,11 @@ function App() {
       {/* NAVBAR */}
       <header className="navbar">
         <div className="nav-inner">
-          <div className="brand" onClick={resetScan} style={{ cursor: "pointer" }}>
+          <div
+            className="brand"
+            onClick={resetScan}
+            style={{ cursor: "pointer" }}
+          >
             <div className="brand-mark">
               <span></span>
               <span></span>
@@ -378,9 +560,24 @@ function App() {
             </div>
           </div>
 
-          <div className="system-status">
-            <span className="status-pulse"></span>
-            <span>ENGINE v2.0 // ONLINE</span>
+          <div className="header-telemetry">
+            <div className={`telemetry-pill status-${engineStatus}`}>
+              <span className="status-pulse"></span>
+              <span>
+                ENGINE:{" "}
+                {engineStatus === "online"
+                  ? "ONLINE"
+                  : engineStatus === "waking"
+                  ? "WAKING..."
+                  : "STANDBY"}
+              </span>
+            </div>
+
+            <div className="telemetry-pill quota-pill">
+              <span>
+                QUOTA: {quota.remaining}/{quota.limit} SCANS LEFT
+              </span>
+            </div>
           </div>
         </div>
       </header>
@@ -405,8 +602,8 @@ function App() {
 
                 <p className="hero-description">
                   Analyze your domain for publicly visible security
-                  misconfigurations—transport, browser headers, cookies,
-                  email authentication, DNS, and dotfile exposure.
+                  misconfigurations—transport, CORS, cookies, DKIM/SPF/DMARC,
+                  DNS takeover vectors, CT logs, and dotfile exposure.
                 </p>
 
                 <div className="capabilities">
@@ -416,15 +613,15 @@ function App() {
                   </div>
                   <div className="capability">
                     <span>02</span>
-                    BROWSER DEFENSE &amp; COOKIES
+                    BROWSER DEFENSE &amp; CORS
                   </div>
                   <div className="capability">
                     <span>03</span>
-                    SPF, DMARC &amp; MTA-STS
+                    SPF, DMARC, DKIM &amp; MTA-STS
                   </div>
                   <div className="capability">
                     <span>04</span>
-                    DNSSEC, CAA &amp; EXPOSURE
+                    CT LOGS, TAKEOVER &amp; EXPOSURE
                   </div>
                 </div>
               </div>
@@ -454,13 +651,43 @@ function App() {
                     />
                   </div>
 
-                  <button type="submit" className="scan-button">
+                  <TurnstileWidget
+                    siteKey={TURNSTILE_SITE_KEY}
+                    resetKey={turnstileResetKey}
+                    onVerify={(tok) => {
+                      setTurnstileToken(tok);
+                      setError("");
+                    }}
+                    onExpire={() => setTurnstileToken("")}
+                    onError={() => {
+                      setTurnstileToken("");
+                      setError("TURNSTILE CHECK FAILED—PLEASE RETRY");
+                    }}
+                  />
+
+                  <button
+                    type="submit"
+                    className="scan-button"
+                    disabled={Boolean(TURNSTILE_SITE_KEY && !turnstileToken)}
+                  >
                     <span>INITIATE SCAN</span>
                     <span className="button-arrow">→</span>
                   </button>
                 </form>
 
-                {error && (
+                {rateLimitBanner && (
+                  <div className="rate-limit-banner">
+                    <strong>
+                      RATE LIMIT REACHED // RETRY IN {rateLimitBanner.retryAfter}s
+                    </strong>
+                    <span>
+                      Cached domain lookups remain free—select a recent target
+                      below or wait for cooldown.
+                    </span>
+                  </div>
+                )}
+
+                {error && !rateLimitBanner && (
                   <div className="error-message">
                     <span>!</span>
                     {error}
@@ -468,7 +695,7 @@ function App() {
                 )}
 
                 <div className="panel-footer">
-                  <span>SSRF-GUARDED</span>
+                  <span>SSRF-GUARDED // IP-PINNED</span>
                   <span>PASSIVE PUBLIC DATA ONLY</span>
                 </div>
               </div>
@@ -522,7 +749,9 @@ function App() {
                         >
                           <div className="history-domain">{item.domain}</div>
                           <div className="history-meta">
-                            <span>{item.score}/100</span>
+                            <span>
+                              {getLetterGrade(item.score)} · {item.score}/100
+                            </span>
                             <span>
                               {item.summary?.critical ?? 0}C /{" "}
                               {item.summary?.warnings ?? 0}W
@@ -555,7 +784,7 @@ function App() {
               </div>
               <div>
                 <span className="footer-marker">●</span>
-                ACTIONABLE REMEDIATION SNIPPETS
+                MULTI-STACK REMEDIATION PRESETS
               </div>
             </div>
           </section>
@@ -661,62 +890,83 @@ function App() {
             </div>
 
             <div className="compare-grid">
-              {compareSelection.map((item) => (
-                <div className="tactical-panel" key={item.domain}>
-                  <div className="panel-header">
-                    <span>{item.domain.toUpperCase()}</span>
-                    <span className="panel-id">{item.meta?.tls_version || "TLS"}</span>
-                  </div>
+              {compareSelection.map((item) => {
+                const grade = getLetterGrade(item.score);
+                return (
+                  <div className="tactical-panel" key={item.domain}>
+                    <div className="panel-header">
+                      <span>{item.domain.toUpperCase()}</span>
+                      <span className="panel-id">
+                        {item.meta?.tls_version || "TLS"}
+                      </span>
+                    </div>
 
-                  <div className="score-display" style={{ padding: "12px 0 20px" }}>
-                    <div className="score-number">
-                      {item.score}
-                      <span>/100</span>
-                    </div>
-                    <div className="score-status">
-                      <span className="status-square"></span>
-                      {getScoreStatus(item.score)}
-                    </div>
-                  </div>
-
-                  <div className="compare-metrics">
-                    <div>
-                      <span>CRITICAL</span>
-                      <strong className="crit-txt">{item.summary?.critical ?? 0}</strong>
-                    </div>
-                    <div>
-                      <span>WARNINGS</span>
-                      <strong className="warn-txt">{item.summary?.warnings ?? 0}</strong>
-                    </div>
-                    <div>
-                      <span>SECURE</span>
-                      <strong className="pass-txt">{item.summary?.passed ?? 0}</strong>
-                    </div>
-                  </div>
-
-                  {item.categories && (
-                    <div className="compare-categories">
-                      {Object.entries(item.categories).map(([key, cat]) => (
-                        <div className="compare-cat-row" key={key}>
-                          <span>{cat.label}</span>
-                          <span>
-                            {cat.score !== null ? `${cat.score}%` : `${cat.passed} PASS`}
-                          </span>
+                    <div
+                      className="score-display score-with-grade"
+                      style={{ padding: "12px 0 20px" }}
+                    >
+                      <div>
+                        <div className="score-number">
+                          {item.score}
+                          <span>/100</span>
                         </div>
-                      ))}
+                        <div className="score-status">
+                          <span className="status-square"></span>
+                          {getScoreStatus(item.score)}
+                        </div>
+                      </div>
+                      <div className={`grade-badge ${getGradeTone(grade)}`}>
+                        {grade}
+                      </div>
                     </div>
-                  )}
 
-                  <button
-                    type="button"
-                    className="action-btn"
-                    style={{ marginTop: 18, width: "100%" }}
-                    onClick={() => finalizeResult(item)}
-                  >
-                    OPEN FULL REPORT →
-                  </button>
-                </div>
-              ))}
+                    <div className="compare-metrics">
+                      <div>
+                        <span>CRITICAL</span>
+                        <strong className="crit-txt">
+                          {item.summary?.critical ?? 0}
+                        </strong>
+                      </div>
+                      <div>
+                        <span>WARNINGS</span>
+                        <strong className="warn-txt">
+                          {item.summary?.warnings ?? 0}
+                        </strong>
+                      </div>
+                      <div>
+                        <span>SECURE</span>
+                        <strong className="pass-txt">
+                          {item.summary?.passed ?? 0}
+                        </strong>
+                      </div>
+                    </div>
+
+                    {item.categories && (
+                      <div className="compare-categories">
+                        {Object.entries(item.categories).map(([key, cat]) => (
+                          <div className="compare-cat-row" key={key}>
+                            <span>{cat.label}</span>
+                            <span>
+                              {cat.score !== null
+                                ? `${cat.score}%`
+                                : `${cat.passed} PASS`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="action-btn"
+                      style={{ marginTop: 18, width: "100%" }}
+                      onClick={() => finalizeResult(item)}
+                    >
+                      OPEN FULL REPORT →
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}
@@ -747,13 +997,15 @@ function App() {
               </div>
 
               <div className="results-actions no-print">
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => runDomainScan(scanResult.domain, true)}
-                >
-                  ↻ RESCAN
-                </button>
+                {!TURNSTILE_SITE_KEY && (
+                  <button
+                    type="button"
+                    className="action-btn"
+                    onClick={() => runDomainScan(scanResult.domain, true)}
+                  >
+                    ↻ RESCAN
+                  </button>
+                )}
                 <button
                   type="button"
                   className="action-btn"
@@ -788,6 +1040,18 @@ function App() {
               </div>
             </div>
 
+            {rateLimitBanner && (
+              <div className="rate-limit-banner" style={{ marginBottom: 22 }}>
+                <strong>
+                  RATE LIMIT REACHED // RETRY IN {rateLimitBanner.retryAfter}s
+                </strong>
+                <span>
+                  Cached domain lookups remain free—wait for the cooldown before
+                  running an uncached scan.
+                </span>
+              </div>
+            )}
+
             {/* TARGET TELEMETRY BAR */}
             {scanResult.meta && (
               <div className="telemetry-bar">
@@ -802,11 +1066,12 @@ function App() {
                   <strong>{scanResult.meta.tls_version || "N/A"}</strong>
                 </div>
                 <div className="telemetry-chip">
-                  <span>EDGE / CDN</span>
+                  <span>EDGE / STACK</span>
                   <strong>
-                    {scanResult.meta.cdn_waf?.length
-                      ? scanResult.meta.cdn_waf.join(", ")
-                      : "NONE DETECTED"}
+                    {[
+                      ...(scanResult.meta.cdn_waf || []),
+                      ...(scanResult.meta.frameworks || []),
+                    ].join(", ") || "NONE DETECTED"}
                   </strong>
                 </div>
                 <div className="telemetry-chip">
@@ -832,16 +1097,28 @@ function App() {
                   <span className="panel-id">SCORE-01</span>
                 </div>
 
-                <div className="score-display">
-                  <div className="score-number">
-                    {scanResult.score}
-                    <span>/100</span>
+                <div className="score-display score-with-grade">
+                  <div>
+                    <div className="score-number">
+                      {scanResult.score}
+                      <span>/100</span>
+                    </div>
+
+                    <div className="score-status">
+                      <span className="status-square"></span>
+                      {getScoreStatus(scanResult.score)}
+                    </div>
                   </div>
 
-                  <div className="score-status">
-                    <span className="status-square"></span>
-                    {getScoreStatus(scanResult.score)}
-                  </div>
+                  {(() => {
+                    const grade = getLetterGrade(scanResult.score);
+                    return (
+                      <div className={`grade-badge ${getGradeTone(grade)}`}>
+                        <span>GRADE</span>
+                        <strong>{grade}</strong>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="score-meter">
@@ -860,6 +1137,13 @@ function App() {
                     <span>100</span>
                   </div>
                 </div>
+
+                {executiveSummary && (
+                  <div className="executive-summary">
+                    <span className="data-label">EXECUTIVE POSTURE SUMMARY</span>
+                    <p>{executiveSummary}</p>
+                  </div>
+                )}
               </div>
 
               {/* SUMMARY */}
@@ -893,7 +1177,10 @@ function App() {
 
                   <div className="summary-item muted-item">
                     <span className="summary-number">
-                      {String(scanResult.summary.not_checked ?? 0).padStart(2, "0")}
+                      {String(scanResult.summary.not_checked ?? 0).padStart(
+                        2,
+                        "0"
+                      )}
                     </span>
                     <span className="summary-label">UNCHECKED</span>
                   </div>
@@ -939,6 +1226,33 @@ function App() {
               </div>
             )}
 
+            {/* VISUAL REDIRECT WATERFALL */}
+            {showWaterfall && (
+              <div className="waterfall-panel">
+                <div className="panel-header" style={{ marginBottom: 14, paddingBottom: 12 }}>
+                  <span>TRANSPORT REDIRECT WATERFALL</span>
+                  <span className="panel-id">HTTP → HTTPS</span>
+                </div>
+
+                <div className="waterfall-chain">
+                  {redirectWaterfall.map((hop, idx) => (
+                    <div className="waterfall-step" key={`${hop.url}-${idx}`}>
+                      <div className={`waterfall-node ${hop.tone}`}>
+                        <span className="hop-url">{hop.url}</span>
+                        <span className={`hop-badge ${hop.tone}`}>
+                          [{hop.statusCode}
+                          {hop.latencyMs !== null ? ` • ${hop.latencyMs}ms` : ""}]
+                        </span>
+                      </div>
+                      {idx < redirectWaterfall.length - 1 && (
+                        <span className="waterfall-arrow">➔</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* FINDINGS HEADER */}
             <div className="findings-section-header">
               <div>
@@ -950,9 +1264,7 @@ function App() {
               </div>
 
               <div className="findings-count">
-                <span>
-                  {String(filteredFindings.length).padStart(2, "0")}
-                </span>
+                <span>{String(filteredFindings.length).padStart(2, "0")}</span>
                 DISPLAYED / {scanResult.findings.length} TOTAL
               </div>
             </div>
@@ -1011,6 +1323,12 @@ function App() {
               {filteredFindings.map((finding, index) => {
                 const fKey = `${finding.id || finding.title}-${index}`;
                 const isExpanded = !!expandedTelemetry[fKey];
+                const presets = getRemediationPresets(finding);
+                const selectedStackId =
+                  activeStackTab[fKey] || presets[0]?.id || "default";
+                const activePreset =
+                  presets.find((p) => p.id === selectedStackId) || presets[0];
+                const telemetryObj = finding.raw_telemetry || finding.evidence;
 
                 return (
                   <article
@@ -1043,7 +1361,7 @@ function App() {
 
                         <div className={`severity-badge ${finding.severity}`}>
                           <span></span>
-                          {getSeverityLabel(finding.severity)}
+                          {getSeverityLabel(finding)}
                         </div>
                       </div>
 
@@ -1066,31 +1384,52 @@ function App() {
                             <span>02</span>
                             RECOMMENDED ACTION
                           </div>
-                          <p>{finding.recommendation}</p>
+                          <p>{finding.remediation || finding.recommendation}</p>
 
-                          {finding.fix_snippet?.code && (
+                          {activePreset && (
                             <div className="snippet-box">
                               <div className="snippet-header">
-                                <span>{finding.fix_snippet.label}</span>
+                                <div className="stack-tabs no-print">
+                                  {presets.map((preset) => (
+                                    <button
+                                      type="button"
+                                      key={preset.id}
+                                      className={`stack-tab ${
+                                        activePreset.id === preset.id
+                                          ? "active"
+                                          : ""
+                                      }`}
+                                      onClick={() =>
+                                        setActiveStackTab((prev) => ({
+                                          ...prev,
+                                          [fKey]: preset.id,
+                                        }))
+                                      }
+                                    >
+                                      {preset.label}
+                                    </button>
+                                  ))}
+                                </div>
+
                                 <button
                                   type="button"
                                   className="copy-snippet-btn no-print"
                                   onClick={() =>
-                                    copySnippet(fKey, finding.fix_snippet.code)
+                                    copySnippet(fKey, activePreset.code)
                                   }
                                 >
                                   {copiedId === fKey ? "COPIED ✓" : "COPY"}
                                 </button>
                               </div>
                               <pre>
-                                <code>{finding.fix_snippet.code}</code>
+                                <code>{activePreset.code}</code>
                               </pre>
                             </div>
                           )}
                         </div>
                       </div>
 
-                      {finding.evidence && (
+                      {telemetryObj && (
                         <div className="telemetry-drawer">
                           <button
                             type="button"
@@ -1104,7 +1443,7 @@ function App() {
 
                           {isExpanded && (
                             <pre className="telemetry-json">
-                              {JSON.stringify(finding.evidence, null, 2)}
+                              {JSON.stringify(telemetryObj, null, 2)}
                             </pre>
                           )}
                         </div>

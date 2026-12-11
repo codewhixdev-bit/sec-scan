@@ -1,7 +1,19 @@
+import asyncio
+import base64
 import re
 
 import dns.asyncresolver
 import dns.resolver
+
+COMMON_DKIM_SELECTORS = [
+    "google",
+    "default",
+    "selector1",
+    "selector2",
+    "k1",
+    "s1",
+    "mail",
+]
 
 
 async def _get_txt_records(domain: str) -> list[str]:
@@ -322,4 +334,84 @@ async def check_email_transport_security(domain: str) -> dict:
         "tls_rpt_record": tls_rpt_record,
         "bimi_present": bimi_present,
         "bimi_record": bimi_record,
+    }
+
+
+def _estimate_dkim_key_bits(key_type: str, public_key_b64: str) -> int | None:
+    """Estimate DKIM key bit length from base64-encoded SubjectPublicKeyInfo."""
+    if not public_key_b64:
+        return None
+    try:
+        padded = public_key_b64 + "=" * (-len(public_key_b64) % 4)
+        raw = base64.b64decode(padded, validate=False)
+    except Exception:
+        return None
+
+    if key_type == "ed25519":
+        return 256 if len(raw) >= 32 else None
+
+    # RSA DER SubjectPublicKeyInfo wraps modulus + ~30-38 bytes of ASN.1 overhead
+    byte_len = len(raw)
+    if byte_len >= 512:
+        return 4096
+    if byte_len >= 260:
+        return 2048
+    if byte_len >= 130:
+        return 1024
+    if byte_len >= 64:
+        return 512
+    return None
+
+
+def _parse_dkim_record(selector: str, record: str) -> dict | None:
+    tags: dict[str, str] = {}
+    for part in record.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        tags[k.strip().lower()] = v.strip()
+
+    if "p" not in tags and tags.get("v", "").lower() != "dkim1":
+        return None
+
+    key_type = tags.get("k", "rsa").lower() or "rsa"
+    pub_key = re.sub(r"\s+", "", tags.get("p", ""))
+    key_present = len(pub_key) > 0
+    key_bits = _estimate_dkim_key_bits(key_type, pub_key) if key_present else None
+
+    return {
+        "selector": selector,
+        "key_type": key_type,
+        "public_key_present": key_present,
+        "key_bits": key_bits,
+        "record": record,
+    }
+
+
+async def check_dkim(domain: str) -> dict:
+    """Concurrently probe common DKIM selectors for {selector}._domainkey.{domain}."""
+    resolver = dns.asyncresolver.Resolver()
+
+    async def _lookup_selector(sel: str) -> dict | None:
+        fqdn = f"{sel}._domainkey.{domain}"
+        try:
+            answers = await resolver.resolve(fqdn, "TXT", lifetime=4)
+            for ans in answers:
+                txt = b"".join(ans.strings).decode("utf-8", errors="replace")
+                parsed = _parse_dkim_record(sel, txt)
+                if parsed is not None:
+                    return parsed
+        except Exception:
+            return None
+        return None
+
+    results = await asyncio.gather(*[_lookup_selector(s) for s in COMMON_DKIM_SELECTORS])
+    discovered = [item for item in results if item is not None]
+    active = [item for item in discovered if item.get("public_key_present")]
+
+    return {
+        "check": "dkim",
+        "selectors_checked": COMMON_DKIM_SELECTORS,
+        "discovered": discovered,
+        "active_selectors": [item["selector"] for item in active],
     }

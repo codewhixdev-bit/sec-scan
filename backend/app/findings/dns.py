@@ -261,3 +261,96 @@ def interpret_email_transport(result: dict) -> dict:
         },
         "evidence": result,
     }
+
+
+def interpret_dkim(result: dict, mx_result: dict | None = None) -> dict:
+    """Convert DKIM selector discovery results into an informational finding."""
+    discovered = result.get("discovered", [])
+    active = [item for item in discovered if item.get("public_key_present")]
+    has_mx = mx_result.get("has_mx") if mx_result else False
+
+    telemetry = {
+        "selectors_checked": result.get("selectors_checked", []),
+        "active_selectors": [item["selector"] for item in active],
+        "discovered": discovered,
+        "mx_present": has_mx,
+    }
+
+    if active:
+        desc = ", ".join(
+            f"{item['selector']} ({item['key_type']}"
+            + (f" {item['key_bits']}-bit" if item.get("key_bits") else "")
+            + ")"
+            for item in active
+        )
+        weak_rsa = any(
+            item["key_type"] == "rsa"
+            and item.get("key_bits") is not None
+            and item["key_bits"] < 2048
+            for item in active
+        )
+        if weak_rsa:
+            return {
+                "id": "dkim",
+                "category": "email_auth",
+                "title": f"DKIM active but uses < 2048-bit RSA key ({desc})",
+                "severity": "warning",
+                "status": "WARNING",
+                "summary": f"Discovered DKIM selector(s): {desc}. At least one RSA key appears shorter than 2048 bits.",
+                "why_it_matters": "1024-bit RSA DKIM keys provide weaker cryptographic assurance against forging.",
+                "recommendation": "Rotate DKIM keys to 2048-bit RSA or Ed25519 via your mail provider.",
+                "remediation": "Rotate DKIM keys to 2048-bit RSA or Ed25519 via your mail provider.",
+                "evidence": telemetry,
+                "raw_telemetry": telemetry,
+            }
+
+        return {
+            "id": "dkim",
+            "category": "email_auth",
+            "title": f"DKIM active ({len(active)} selector(s) discovered)",
+            "severity": "info",
+            "status": "SECURE",
+            "summary": f"Discovered active DKIM key(s): {desc}.",
+            "why_it_matters": "DKIM cryptographically signs outbound email so recipients can verify authenticity.",
+            "recommendation": "Rotate DKIM keys periodically and keep selectors aligned with active senders.",
+            "remediation": "Rotate DKIM keys periodically and keep selectors aligned with active senders.",
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    if has_mx:
+        return {
+            "id": "dkim",
+            "category": "email_auth",
+            "title": "No common DKIM selectors found for mail-enabled domain",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": (
+                "Domain publishes MX records, but none of the common DKIM selectors "
+                f"({', '.join(result.get('selectors_checked', []))}) resolved with an active key."
+            ),
+            "why_it_matters": "Without DKIM signing, outbound mail relies solely on SPF and is more likely to fail DMARC alignment.",
+            "recommendation": "Enable DKIM signing in your email provider and publish the TXT record under <selector>._domainkey.",
+            "remediation": "Enable DKIM signing in your email provider and publish the TXT record under <selector>._domainkey.",
+            "fix_snippet": {
+                "language": "dns",
+                "label": "DKIM TXT RECORD TEMPLATE",
+                "code": 'TXT selector1._domainkey "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A..."',
+            },
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    return {
+        "id": "dkim",
+        "category": "email_auth",
+        "title": "No common DKIM selectors detected (no MX records)",
+        "severity": "info",
+        "status": "INFO",
+        "summary": "No MX records or common DKIM selector TXT records were found.",
+        "why_it_matters": "Non-sending domains without MX records typically do not publish DKIM keys (though custom selectors may still exist).",
+        "recommendation": "If this domain sends transactional or marketing email, ensure DKIM is configured.",
+        "remediation": "If this domain sends transactional or marketing email, ensure DKIM is configured.",
+        "evidence": telemetry,
+        "raw_telemetry": telemetry,
+    }

@@ -1,37 +1,100 @@
 import time
-from collections import defaultdict, deque
-from threading import Lock
+from dataclasses import dataclass
+
+from fastapi import HTTPException
+
+from app.core.store import KeyValueStore
+
+BURST_LIMIT = 2
+BURST_WINDOW_SECONDS = 60
+DAILY_LIMIT = 8
+DAILY_WINDOW_SECONDS = 86400
 
 
-class RateLimiter:
-    """Simple sliding-window per-IP rate limiter."""
+@dataclass(frozen=True)
+class RateLimitStatus:
+    limit: int
+    remaining: int
+    reset_epoch: int
 
-    def __init__(self, max_requests: int = 20, window_seconds: int = 60) -> None:
-        self.max_requests = max_requests
-        self.window_seconds = window_seconds
-        self._buckets: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = Lock()
+    def to_headers(self) -> dict[str, str]:
+        return {
+            "X-RateLimit-Limit": str(self.limit),
+            "X-RateLimit-Remaining": str(self.remaining),
+            "X-RateLimit-Reset": str(self.reset_epoch),
+        }
 
-    def check(self, key: str) -> tuple[bool, int]:
-        """
-        Record a request for `key` if allowed.
-        Returns (allowed, retry_after_seconds).
-        """
-        now = time.monotonic()
-        cutoff = now - self.window_seconds
 
-        with self._lock:
-            bucket = self._buckets[key]
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
+class DualWindowRateLimiter:
+    """
+    Dual-window rate limiter backed by Upstash Redis or in-memory TTL store:
+    - Burst: max 2 requests per 60s (rate:burst:{ip})
+    - Daily: max 8 uncached scans per rolling 24h (rate:day:{ip})
+    """
 
-            if len(bucket) >= self.max_requests:
-                retry_after = max(1, int(self.window_seconds - (now - bucket[0])) + 1)
-                return False, retry_after
+    def __init__(
+        self,
+        store: KeyValueStore,
+        burst_limit: int = BURST_LIMIT,
+        burst_window_seconds: int = BURST_WINDOW_SECONDS,
+        daily_limit: int = DAILY_LIMIT,
+        daily_window_seconds: int = DAILY_WINDOW_SECONDS,
+    ) -> None:
+        self.store = store
+        self.burst_limit = burst_limit
+        self.burst_window_seconds = burst_window_seconds
+        self.daily_limit = daily_limit
+        self.daily_window_seconds = daily_window_seconds
 
-            bucket.append(now)
-            return True, 0
+    async def get_daily_status(self, client_ip: str) -> RateLimitStatus:
+        count, ttl = await self.store.get_count_and_ttl(f"rate:day:{client_ip}")
+        now = int(time.time())
+        remaining = max(0, self.daily_limit - count)
+        reset_epoch = now + (ttl if ttl > 0 else self.daily_window_seconds)
+        return RateLimitStatus(
+            limit=self.daily_limit,
+            remaining=remaining,
+            reset_epoch=reset_epoch,
+        )
 
-    def reset(self) -> None:
-        with self._lock:
-            self._buckets.clear()
+    async def enforce_burst(self, client_ip: str) -> None:
+        key = f"rate:burst:{client_ip}"
+        count, ttl = await self.store.incr_with_ttl(key, self.burst_window_seconds)
+        if count > self.burst_limit:
+            daily = await self.get_daily_status(client_ip)
+            headers = {
+                **daily.to_headers(),
+                "Retry-After": str(max(1, ttl)),
+            }
+            raise HTTPException(
+                status_code=429,
+                detail=f"Burst rate limit exceeded. Try again in {max(1, ttl)}s.",
+                headers=headers,
+            )
+
+    async def consume_daily_quota(self, client_ip: str) -> RateLimitStatus:
+        key = f"rate:day:{client_ip}"
+        count, ttl = await self.store.incr_with_ttl(key, self.daily_window_seconds)
+        now = int(time.time())
+        reset_epoch = now + max(1, ttl)
+
+        if count > self.daily_limit:
+            status = RateLimitStatus(
+                limit=self.daily_limit,
+                remaining=0,
+                reset_epoch=reset_epoch,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily scan quota ({self.daily_limit}/24h) exceeded. Try again in {max(1, ttl)}s.",
+                headers={
+                    **status.to_headers(),
+                    "Retry-After": str(max(1, ttl)),
+                },
+            )
+
+        return RateLimitStatus(
+            limit=self.daily_limit,
+            remaining=max(0, self.daily_limit - count),
+            reset_epoch=reset_epoch,
+        )

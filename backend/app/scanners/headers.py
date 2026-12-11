@@ -143,6 +143,7 @@ async def check_headers(
         "cookies": [],
         "disclosure": {},
         "cdn_waf": [],
+        "cors": {},
         "error": None,
     }
 
@@ -152,7 +153,11 @@ async def check_headers(
 
     try:
         if https_response is None:
-            https_response = await safe_fetch(f"https://{domain}", client)
+            https_response = await safe_fetch(
+                f"https://{domain}",
+                client,
+                extra_headers={"Origin": "https://untrusted-origin.example"},
+            )
 
         result["available"] = True
         result["status_code"] = https_response.status_code
@@ -171,6 +176,27 @@ async def check_headers(
         }
 
         result["cookies"] = _parse_cookies(https_response.set_cookies)
+
+        acao = https_response.headers.get("access-control-allow-origin")
+        acac = https_response.headers.get("access-control-allow-credentials")
+        cache_ctrl = https_response.headers.get("cache-control", "")
+        www_auth = https_response.headers.get("www-authenticate")
+        result["cors"] = {
+            "origin_sent": "https://untrusted-origin.example",
+            "access_control_allow_origin": acao,
+            "access_control_allow_credentials": acac,
+            "has_sensitive_context": bool(
+                https_response.set_cookies
+                or www_auth
+                or "private" in cache_ctrl.lower()
+                or "no-store" in cache_ctrl.lower()
+            ),
+            "raw_headers": {
+                k: v
+                for k, v in https_response.headers.items()
+                if k.lower().startswith("access-control-")
+            },
+        }
 
         disclosure = {}
         for h_name in DISCLOSURE_HEADERS:
