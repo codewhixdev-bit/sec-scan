@@ -1782,3 +1782,491 @@ footer {
   }
 
 }
+
+
+/* ========================================= */
+/* v2.0 ADDITIONS */
+/* ========================================= */
+
+.summary-grid.four-col {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.muted-item .summary-number {
+  color: #7d8f83;
+}
+
+.results-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.action-btn {
+  padding: 11px 14px;
+  background: rgba(13, 20, 15, 0.9);
+  border: 1px solid #2b3a2f;
+  color: #8ea095;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  letter-spacing: 1px;
+  transition: 0.2s;
+}
+
+.action-btn:hover {
+  border-color: #39ff88;
+  color: #39ff88;
+}
+
+.action-btn.accent {
+  background: #39ff88;
+  border-color: #39ff88;
+  color: #071008;
+  font-weight: bold;
+}
+
+.action-btn.accent:hover {
+  background: transparent;
+  color: #39ff88;
+}
+
+/* Telemetry Bar */
+.telemetry-bar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.telemetry-chip {
+  padding: 14px 16px;
+  border: 1px solid #223026;
+  background: rgba(10, 16, 12, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.telemetry-chip span {
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1.5px;
+  color: #5b6b60;
+}
+
+.telemetry-chip strong {
+  font-family: "Courier New", monospace;
+  font-size: 12px;
+  color: #dce8df;
+  word-break: break-word;
+}
+
+/* Category Breakdown */
+.category-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 12px;
+  margin: -45px 0 60px;
+}
+
+.category-card {
+  text-align: left;
+  padding: 16px;
+  border: 1px solid #243228;
+  background: rgba(11, 17, 13, 0.9);
+  color: inherit;
+  cursor: pointer;
+  transition: 0.2s;
+}
+
+.category-card:hover,
+.category-card.active {
+  border-color: #39ff88;
+  background: rgba(57, 255, 136, 0.05);
+}
+
+.cat-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  color: #93a398;
+}
+
+.cat-top strong {
+  color: #39ff88;
+  font-size: 13px;
+}
+
+.cat-bar {
+  height: 3px;
+  background: #1a251d;
+  margin: 10px 0;
+}
+
+.cat-bar-fill {
+  height: 100%;
+  background: #39ff88;
+  transition: width 0.4s ease;
+}
+
+.cat-counts {
+  display: flex;
+  justify-content: space-between;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  color: #5c6b61;
+}
+
+/* Filter Bar */
+.filter-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 24px;
+  padding: 14px 16px;
+  border: 1px solid #223026;
+  background: rgba(10, 15, 11, 0.85);
+}
+
+.filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filter-pill {
+  padding: 7px 11px;
+  background: transparent;
+  border: 1px solid #2a392e;
+  color: #7c8d82;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  letter-spacing: 1px;
+  transition: 0.2s;
+}
+
+.filter-pill:hover,
+.filter-pill.active {
+  border-color: #39ff88;
+  color: #39ff88;
+  background: rgba(57, 255, 136, 0.07);
+}
+
+.filter-pill.sev-critical.active {
+  border-color: #ff5555;
+  color: #ff5555;
+  background: rgba(255, 85, 85, 0.08);
+}
+
+.filter-pill.sev-warning.active {
+  border-color: #ffb020;
+  color: #ffb020;
+  background: rgba(255, 176, 32, 0.08);
+}
+
+.filter-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.filter-search {
+  padding: 7px 12px;
+  background: #080c09;
+  border: 1px solid #2a392e;
+  color: #e4eee6;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  outline: none;
+  min-width: 190px;
+}
+
+.filter-search:focus {
+  border-color: #39ff88;
+}
+
+.empty-filter-state {
+  padding: 40px;
+  text-align: center;
+  border: 1px dashed #29382d;
+  font-family: "Courier New", monospace;
+  font-size: 12px;
+  letter-spacing: 1px;
+  color: #6b7a70;
+}
+
+/* Copyable Snippet Box */
+.snippet-box {
+  margin-top: 14px;
+  border: 1px solid #253629;
+  background: #070b08;
+}
+
+.snippet-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid #1e2c22;
+  background: #0d140f;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: #708276;
+}
+
+.copy-snippet-btn {
+  padding: 4px 8px;
+  background: transparent;
+  border: 1px solid #35493b;
+  color: #39ff88;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1px;
+}
+
+.copy-snippet-btn:hover {
+  background: #39ff88;
+  color: #071008;
+}
+
+.snippet-box pre {
+  padding: 12px;
+  overflow-x: auto;
+  font-family: "Courier New", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #bde6cb;
+}
+
+/* Telemetry Drawer */
+.telemetry-drawer {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid #1e2a21;
+}
+
+.telemetry-toggle {
+  background: transparent;
+  border: none;
+  color: #698071;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  letter-spacing: 1.2px;
+}
+
+.telemetry-toggle:hover {
+  color: #39ff88;
+}
+
+.telemetry-json {
+  margin-top: 12px;
+  padding: 14px;
+  background: #070a08;
+  border: 1px solid #202d24;
+  overflow-x: auto;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #88a391;
+}
+
+/* History & Compare */
+.history-panel {
+  margin-top: 56px;
+  padding-top: 28px;
+  border-top: 1px solid #1d2a20;
+}
+
+.history-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+
+.history-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.history-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.history-card {
+  border: 1px solid #243328;
+  background: rgba(11, 17, 13, 0.9);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: 0.2s;
+}
+
+.history-card.selected,
+.history-card:hover {
+  border-color: #39ff88;
+}
+
+.history-card-main {
+  padding: 14px;
+  cursor: pointer;
+}
+
+.history-domain {
+  font-family: "Courier New", monospace;
+  font-size: 13px;
+  font-weight: bold;
+  color: #e0ebe3;
+  word-break: break-all;
+}
+
+.history-meta {
+  margin-top: 8px;
+  display: flex;
+  justify-content: space-between;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #39ff88;
+}
+
+.history-meta span:last-child {
+  color: #7e8e83;
+}
+
+.compare-toggle {
+  padding: 8px 12px;
+  border: none;
+  border-top: 1px solid #1f2b22;
+  background: #0a100c;
+  color: #6b7c71;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1px;
+  text-align: left;
+}
+
+.compare-toggle.active,
+.compare-toggle:hover {
+  color: #39ff88;
+  background: rgba(57, 255, 136, 0.06);
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+.compare-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 14px 0;
+  border-top: 1px solid #223026;
+  border-bottom: 1px solid #223026;
+}
+
+.compare-metrics div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  color: #6c7c71;
+}
+
+.compare-metrics strong {
+  font-size: 22px;
+}
+
+.crit-txt { color: #ff5a5a; }
+.warn-txt { color: #ffb020; }
+.pass-txt { color: #39ff88; }
+
+.compare-categories {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compare-cat-row {
+  display: flex;
+  justify-content: space-between;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #8b9b90;
+  padding: 6px 0;
+  border-bottom: 1px solid #19241c;
+}
+
+@media (max-width: 1000px) {
+  .telemetry-bar,
+  .category-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .category-grid {
+    margin-top: 0;
+  }
+  .summary-grid.four-col {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+  .compare-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .telemetry-bar,
+  .category-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  .grid-background,
+  .noise,
+  .no-print,
+  .navbar .system-status {
+    display: none !important;
+  }
+  body,
+  .app {
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+  .tactical-panel,
+  .finding-card,
+  .telemetry-chip,
+  .category-card,
+  .finding-summary-box,
+  .snippet-box {
+    background: #ffffff !important;
+    color: #111111 !important;
+    border-color: #cccccc !important;
+  }
+  .score-number,
+  .finding-title h3,
+  .detail-block p,
+  .finding-summary-box p {
+    color: #111111 !important;
+  }
+}

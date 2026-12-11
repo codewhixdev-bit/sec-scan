@@ -1,219 +1,441 @@
-def interpret_headers(result: dict) -> list:
-    findings = []
+WEAK_REFERRER_POLICIES = {"unsafe-url", "no-referrer-when-downgrade", "origin"}
 
-    # --------------------------------------------------
-    # Headers unavailable
-    # --------------------------------------------------
 
-    if not result["available"]:
+def interpret_headers(result: dict) -> list[dict]:
+    """Convert raw HTTP header, cookie, and disclosure results into findings."""
+    findings: list[dict] = []
+
+    if not result.get("available"):
         findings.append({
+            "id": "headers_unavailable",
+            "category": "browser_defense",
             "title": "Security headers could not be checked",
             "severity": "warning",
-            "summary": (
-                "We could not retrieve the website's HTTP response headers."
-            ),
+            "summary": "We could not retrieve the website's HTTP response headers.",
             "why_it_matters": (
-                "Without being able to inspect the headers, we cannot "
-                "determine whether important browser security protections "
-                "are configured."
+                "Without inspecting response headers, browser defenses cannot be verified."
             ),
-            "recommendation": (
-                "Make sure the website is reachable over HTTPS and try "
-                "the scan again."
-            ),
+            "recommendation": "Ensure the domain is reachable over HTTPS and re-run the scan.",
+            "evidence": {"error": result.get("error")},
         })
-
         return findings
 
-    headers = result["headers"]
+    headers = result.get("headers", {})
+    parsed = result.get("parsed", {})
 
-    # --------------------------------------------------
-    # HSTS
-    # --------------------------------------------------
-
-    if headers["strict-transport-security"]["present"]:
+    # 1. HSTS (value-aware)
+    hsts = headers.get("strict-transport-security", {})
+    hsts_parsed = parsed.get("hsts", {})
+    if not hsts.get("present"):
         findings.append({
-            "title": "HSTS is enabled",
-            "severity": "info",
-            "summary": (
-                "Your website tells browsers to use HTTPS for future visits."
-            ),
-            "why_it_matters": (
-                "HSTS helps prevent browsers from falling back to an "
-                "insecure HTTP connection."
-            ),
-            "recommendation": (
-                "Keep HSTS enabled and review its configuration periodically."
-            ),
-        })
-    else:
-        findings.append({
+            "id": "hsts",
+            "category": "browser_defense",
             "title": "HSTS is missing",
             "severity": "warning",
-            "summary": (
-                "Your website does not currently send a "
-                "Strict-Transport-Security header."
-            ),
+            "summary": "Your website does not send a Strict-Transport-Security header.",
             "why_it_matters": (
-                "HSTS can help prevent browsers from connecting to your "
-                "website over an insecure HTTP connection."
+                "HSTS instructs browsers to always connect via HTTPS, preventing SSL-stripping attacks."
             ),
-            "recommendation": (
-                "Ask your website administrator or hosting provider to "
-                "configure the Strict-Transport-Security header."
-            ),
-        })
-
-    # --------------------------------------------------
-    # Content Security Policy
-    # --------------------------------------------------
-
-    if headers["content-security-policy"]["present"]:
-        findings.append({
-            "title": "Content Security Policy is configured",
-            "severity": "info",
-            "summary": (
-                "Your website sends a Content-Security-Policy header."
-            ),
-            "why_it_matters": (
-                "CSP can reduce the impact of certain cross-site scripting "
-                "and content-injection attacks."
-            ),
-            "recommendation": (
-                "Keep the policy maintained and review it when your "
-                "website changes."
-            ),
+            "recommendation": "Add Strict-Transport-Security with at least a 1-year max-age.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "RECOMMENDED HEADER",
+                "code": "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+            },
+            "evidence": {"present": False},
         })
     else:
+        max_age = hsts_parsed.get("max_age")
+        if max_age is None or max_age < 15552000:
+            findings.append({
+                "id": "hsts",
+                "category": "browser_defense",
+                "title": "HSTS max-age is too short",
+                "severity": "warning",
+                "summary": (
+                    f"HSTS is present, but max-age ({max_age or 0}s) is below the recommended "
+                    "6-to-12 month minimum."
+                ),
+                "why_it_matters": (
+                    "Short HSTS lifetimes expire quickly, leaving returning visitors exposed to downgrade attacks."
+                ),
+                "recommendation": "Increase max-age to at least 31536000 seconds (1 year).",
+                "fix_snippet": {
+                    "language": "http",
+                    "label": "RECOMMENDED HEADER",
+                    "code": "Strict-Transport-Security: max-age=31536000; includeSubDomains",
+                },
+                "evidence": {"value": hsts.get("value"), **hsts_parsed},
+            })
+        else:
+            findings.append({
+                "id": "hsts",
+                "category": "browser_defense",
+                "title": "HSTS is enabled",
+                "severity": "info",
+                "summary": (
+                    f"Strict-Transport-Security is configured with max-age={max_age}s"
+                    + (" and includeSubDomains." if hsts_parsed.get("include_subdomains") else ".")
+                ),
+                "why_it_matters": "HSTS prevents browsers from downgrading to insecure HTTP.",
+                "recommendation": "Keep HSTS enabled and consider adding preload if all subdomains use HTTPS.",
+                "evidence": {"value": hsts.get("value"), **hsts_parsed},
+            })
+
+    # 2. Content-Security-Policy (value-aware)
+    csp = headers.get("content-security-policy", {})
+    csp_parsed = parsed.get("csp", {})
+    if not csp.get("present"):
         findings.append({
+            "id": "csp",
+            "category": "browser_defense",
             "title": "Content Security Policy is missing",
             "severity": "warning",
+            "summary": "Your website does not send a Content-Security-Policy header.",
+            "why_it_matters": (
+                "Without CSP, browsers cannot restrict unauthorized scripts, increasing XSS impact."
+            ),
+            "recommendation": "Deploy a strict CSP starting with default-src 'self' and script nonces/hashes.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "BASELINE CSP HEADER",
+                "code": "Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'",
+            },
+            "evidence": {"present": False},
+        })
+    else:
+        weaknesses = []
+        if csp_parsed.get("unsafe_inline"):
+            weaknesses.append("'unsafe-inline'")
+        if csp_parsed.get("unsafe_eval"):
+            weaknesses.append("'unsafe-eval'")
+        if csp_parsed.get("wildcard_source"):
+            weaknesses.append("wildcard '*'")
+
+        if weaknesses:
+            findings.append({
+                "id": "csp",
+                "category": "browser_defense",
+                "title": "Content Security Policy allows unsafe directives",
+                "severity": "warning",
+                "summary": (
+                    f"CSP is present, but includes permissive directives ({', '.join(weaknesses)}) "
+                    "that weaken XSS protection."
+                ),
+                "why_it_matters": (
+                    "Permitting 'unsafe-inline', 'unsafe-eval', or '*' allows injected scripts "
+                    "to execute inside the page origin."
+                ),
+                "recommendation": "Replace unsafe directives with cryptographic nonces or SHA hashes.",
+                "evidence": {"value": csp.get("value"), "weaknesses": weaknesses},
+            })
+        else:
+            findings.append({
+                "id": "csp",
+                "category": "browser_defense",
+                "title": "Content Security Policy is configured",
+                "severity": "info",
+                "summary": "Your website sends a Content-Security-Policy without obvious unsafe wildcards.",
+                "why_it_matters": "CSP mitigates cross-site scripting and unauthorized resource loading.",
+                "recommendation": "Keep directives tight as new third-party scripts or APIs are added.",
+                "evidence": {"value": csp.get("value"), "directives": csp_parsed.get("directives", [])},
+            })
+
+    # 3. X-Content-Type-Options
+    xcto = headers.get("x-content-type-options", {})
+    xcto_val = (xcto.get("value") or "").strip().lower()
+    if not xcto.get("present") or xcto_val != "nosniff":
+        findings.append({
+            "id": "x_content_type_options",
+            "category": "browser_defense",
+            "title": "X-Content-Type-Options is missing or misconfigured"
+            if xcto.get("present")
+            else "X-Content-Type-Options is missing",
+            "severity": "warning",
             "summary": (
-                "Your website does not currently send a "
-                "Content-Security-Policy header."
+                f"Expected 'nosniff', got '{xcto.get('value')}'."
+                if xcto.get("present")
+                else "Your website does not send the X-Content-Type-Options header."
             ),
             "why_it_matters": (
-                "A Content Security Policy can provide an additional layer "
-                "of protection against certain browser-based attacks."
+                "Without nosniff, browsers may MIME-sniff non-executable uploads into executable scripts."
             ),
-            "recommendation": (
-                "Ask your website developer to review whether a "
-                "Content-Security-Policy can be safely added."
-            ),
+            "recommendation": "Set X-Content-Type-Options: nosniff on all responses.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "RECOMMENDED HEADER",
+                "code": "X-Content-Type-Options: nosniff",
+            },
+            "evidence": {"present": xcto.get("present"), "value": xcto.get("value")},
         })
-
-    # --------------------------------------------------
-    # X-Content-Type-Options
-    # --------------------------------------------------
-
-    if headers["x-content-type-options"]["present"]:
+    else:
         findings.append({
+            "id": "x_content_type_options",
+            "category": "browser_defense",
             "title": "Content type protection is enabled",
             "severity": "info",
-            "summary": (
-                "Your website sends the X-Content-Type-Options header."
-            ),
-            "why_it_matters": (
-                "This helps prevent browsers from incorrectly interpreting "
-                "some resources as a different content type."
-            ),
-            "recommendation": (
-                "Keep X-Content-Type-Options configured with a secure value."
-            ),
-        })
-    else:
-        findings.append({
-            "title": "X-Content-Type-Options is missing",
-            "severity": "warning",
-            "summary": (
-                "Your website does not currently send the "
-                "X-Content-Type-Options header."
-            ),
-            "why_it_matters": (
-                "This header can help prevent certain types of "
-                "content-type confusion in browsers."
-            ),
-            "recommendation": (
-                "Ask your website administrator to add "
-                "X-Content-Type-Options: nosniff."
-            ),
+            "summary": "Your website sends X-Content-Type-Options: nosniff.",
+            "why_it_matters": "Prevents MIME-type confusion attacks in browsers.",
+            "recommendation": "Keep X-Content-Type-Options: nosniff enabled across all routes.",
+            "evidence": {"value": xcto.get("value")},
         })
 
-    # --------------------------------------------------
-    # Referrer Policy
-    # --------------------------------------------------
-
-    if headers["referrer-policy"]["present"]:
+    # 4. Clickjacking protection (X-Frame-Options or CSP frame-ancestors)
+    xfo = headers.get("x-frame-options", {})
+    has_frame_ancestors = csp_parsed.get("has_frame_ancestors", False)
+    if xfo.get("present") or has_frame_ancestors:
         findings.append({
-            "title": "Referrer Policy is configured",
+            "id": "clickjacking",
+            "category": "browser_defense",
+            "title": "Clickjacking protection is configured",
             "severity": "info",
             "summary": (
-                "Your website specifies how referrer information "
-                "should be shared."
+                "Framing is restricted via "
+                + ("CSP frame-ancestors" if has_frame_ancestors else f"X-Frame-Options ({xfo.get('value')})")
+                + "."
             ),
-            "why_it_matters": (
-                "A suitable Referrer-Policy can reduce unnecessary "
-                "information being shared with other websites."
-            ),
-            "recommendation": (
-                "Keep the policy configured and review it when your "
-                "website changes."
-            ),
+            "why_it_matters": "Prevents attackers from embedding your site in hidden iframes to trick clicks.",
+            "recommendation": "Maintain frame-ancestors 'self' or 'none' in CSP alongside X-Frame-Options.",
+            "evidence": {
+                "x_frame_options": xfo.get("value"),
+                "csp_frame_ancestors": has_frame_ancestors,
+            },
         })
     else:
         findings.append({
+            "id": "clickjacking",
+            "category": "browser_defense",
+            "title": "Clickjacking protection is missing",
+            "severity": "warning",
+            "summary": "Neither X-Frame-Options nor CSP frame-ancestors was detected.",
+            "why_it_matters": (
+                "Any third-party site can embed your pages in an iframe, enabling UI redressing / clickjacking."
+            ),
+            "recommendation": "Add X-Frame-Options: DENY (or SAMEORIGIN) and CSP frame-ancestors.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "CLICKJACKING HEADERS",
+                "code": "X-Frame-Options: SAMEORIGIN\nContent-Security-Policy: frame-ancestors 'self'",
+            },
+            "evidence": {"x_frame_options": None, "csp_frame_ancestors": False},
+        })
+
+    # 5. Referrer-Policy
+    ref = headers.get("referrer-policy", {})
+    ref_val = (ref.get("value") or "").strip().lower()
+    if not ref.get("present"):
+        findings.append({
+            "id": "referrer_policy",
+            "category": "browser_defense",
             "title": "Referrer Policy is missing",
             "severity": "warning",
-            "summary": (
-                "Your website does not currently specify a "
-                "Referrer-Policy."
-            ),
-            "why_it_matters": (
-                "Without an explicit policy, your website may share more "
-                "referrer information than necessary."
-            ),
-            "recommendation": (
-                "Ask your website administrator to configure an "
-                "appropriate Referrer-Policy."
-            ),
+            "summary": "Your website does not specify a Referrer-Policy header.",
+            "why_it_matters": "URLs containing tokens or sensitive paths may leak in Referer headers.",
+            "recommendation": "Configure Referrer-Policy: strict-origin-when-cross-origin or no-referrer.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "RECOMMENDED HEADER",
+                "code": "Referrer-Policy: strict-origin-when-cross-origin",
+            },
+            "evidence": {"present": False},
         })
-
-    # --------------------------------------------------
-    # Permissions Policy
-    # --------------------------------------------------
-
-    if headers["permissions-policy"]["present"]:
+    elif ref_val in WEAK_REFERRER_POLICIES:
         findings.append({
-            "title": "Permissions Policy is configured",
-            "severity": "info",
-            "summary": (
-                "Your website sends a Permissions-Policy header."
-            ),
-            "why_it_matters": (
-                "Permissions Policy can restrict access to certain browser "
-                "features such as the camera, microphone, and location."
-            ),
-            "recommendation": (
-                "Keep the policy aligned with the browser features "
-                "your website needs."
-            ),
+            "id": "referrer_policy",
+            "category": "browser_defense",
+            "title": "Referrer Policy is permissive",
+            "severity": "warning",
+            "summary": f"Referrer-Policy is set to '{ref.get('value')}', which leaks URL details cross-origin.",
+            "why_it_matters": "Full URL paths or query strings may be sent to external third parties.",
+            "recommendation": "Tighten Referrer-Policy to strict-origin-when-cross-origin.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "RECOMMENDED HEADER",
+                "code": "Referrer-Policy: strict-origin-when-cross-origin",
+            },
+            "evidence": {"value": ref.get("value")},
         })
     else:
         findings.append({
+            "id": "referrer_policy",
+            "category": "browser_defense",
+            "title": "Referrer Policy is configured",
+            "severity": "info",
+            "summary": f"Your website enforces Referrer-Policy: {ref.get('value')}.",
+            "why_it_matters": "Limits referrer leakage when users navigate to external domains.",
+            "recommendation": "Keep Referrer-Policy set to strict-origin-when-cross-origin or stricter.",
+            "evidence": {"value": ref.get("value")},
+        })
+
+    # 6. Permissions-Policy
+    perm = headers.get("permissions-policy", {})
+    if perm.get("present"):
+        findings.append({
+            "id": "permissions_policy",
+            "category": "browser_defense",
+            "title": "Permissions Policy is configured",
+            "severity": "info",
+            "summary": "Your website sends a Permissions-Policy header restricting browser APIs.",
+            "why_it_matters": "Blocks embedded scripts from silently accessing camera, mic, or geolocation.",
+            "recommendation": "Keep unused browser features disabled with () syntax.",
+            "evidence": {"value": perm.get("value")},
+        })
+    else:
+        findings.append({
+            "id": "permissions_policy",
+            "category": "browser_defense",
             "title": "Permissions Policy is missing",
             "severity": "warning",
+            "summary": "Your website does not send a Permissions-Policy header.",
+            "why_it_matters": "Restricts access to sensitive browser hardware APIs like camera, mic, and payment.",
+            "recommendation": "Add Permissions-Policy disabling unused capabilities.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "RECOMMENDED HEADER",
+                "code": "Permissions-Policy: camera=(), microphone=(), geolocation=()",
+            },
+            "evidence": {"present": False},
+        })
+
+    # 7. Cross-Origin Isolation Headers (COOP / CORP / COEP) - Informational
+    coop = headers.get("cross-origin-opener-policy", {})
+    corp = headers.get("cross-origin-resource-policy", {})
+    coep = headers.get("cross-origin-embedder-policy", {})
+    configured_co = [
+        name
+        for name, obj in [("COOP", coop), ("CORP", corp), ("COEP", coep)]
+        if obj.get("present")
+    ]
+    if configured_co:
+        findings.append({
+            "id": "cross_origin",
+            "category": "browser_defense",
+            "title": f"Cross-Origin isolation headers present ({', '.join(configured_co)})",
+            "severity": "info",
+            "summary": f"Detected {', '.join(configured_co)} response headers.",
+            "why_it_matters": "Cross-origin isolation mitigates Spectre-style side-channel leaks and window opener hijacking.",
+            "recommendation": "Verify COOP/CORP settings align with third-party OAuth popups or embeds.",
+            "evidence": {
+                "coop": coop.get("value"),
+                "corp": corp.get("value"),
+                "coep": coep.get("value"),
+            },
+        })
+    else:
+        findings.append({
+            "id": "cross_origin",
+            "category": "browser_defense",
+            "title": "Cross-Origin isolation headers not set",
+            "severity": "warning",
+            "summary": "Cross-Origin-Opener-Policy (COOP) and Cross-Origin-Resource-Policy (CORP) were not detected.",
+            "why_it_matters": "COOP and CORP protect browsing contexts and assets from cross-origin window or side-channel attacks.",
+            "recommendation": "Consider adding Cross-Origin-Opener-Policy: same-origin where compatible.",
+            "fix_snippet": {
+                "language": "http",
+                "label": "CROSS-ORIGIN HEADERS",
+                "code": "Cross-Origin-Opener-Policy: same-origin\nCross-Origin-Resource-Policy: same-origin",
+            },
+            "evidence": {"coop": None, "corp": None, "coep": None},
+        })
+
+    # 8. Cookie Security Flags
+    cookies = result.get("cookies", [])
+    if not cookies:
+        findings.append({
+            "id": "cookies",
+            "category": "browser_defense",
+            "title": "No cookies set on landing response",
+            "severity": "info",
+            "summary": "The initial HTTPS response did not set any Set-Cookie headers.",
+            "why_it_matters": "Stateless landing pages reduce CSRF and session-cookie exposure.",
+            "recommendation": "Ensure authenticated endpoints enforce Secure, HttpOnly, and SameSite flags.",
+            "evidence": {"cookie_count": 0},
+        })
+    else:
+        insecure_cookies = [
+            c["name"] for c in cookies if not c["secure"] or not c["httponly"] or not c["samesite"]
+        ]
+        missing_secure = [c["name"] for c in cookies if not c["secure"]]
+        if missing_secure:
+            findings.append({
+                "id": "cookies",
+                "category": "browser_defense",
+                "title": "Cookies missing Secure flag",
+                "severity": "critical",
+                "summary": f"Cookies ({', '.join(missing_secure)}) lack the Secure attribute.",
+                "why_it_matters": "Cookies without Secure can be transmitted over unencrypted HTTP connections.",
+                "recommendation": "Set Secure, HttpOnly, and SameSite=Lax (or Strict) on all sensitive cookies.",
+                "fix_snippet": {
+                    "language": "http",
+                    "label": "COOKIE ATTRIBUTES",
+                    "code": "Set-Cookie: session=...; Path=/; Secure; HttpOnly; SameSite=Lax",
+                },
+                "evidence": {"cookies": cookies},
+            })
+        elif insecure_cookies:
+            findings.append({
+                "id": "cookies",
+                "category": "browser_defense",
+                "title": "Cookies missing HttpOnly or SameSite flags",
+                "severity": "warning",
+                "summary": f"Cookies ({', '.join(insecure_cookies)}) are missing HttpOnly or SameSite attributes.",
+                "why_it_matters": "Missing HttpOnly allows JS access via XSS; missing SameSite increases CSRF risk.",
+                "recommendation": "Add HttpOnly and SameSite=Lax/Strict where cookies do not require JS access.",
+                "evidence": {"cookies": cookies},
+            })
+        else:
+            findings.append({
+                "id": "cookies",
+                "category": "browser_defense",
+                "title": "Cookie security attributes are configured",
+                "severity": "info",
+                "summary": f"All {len(cookies)} Set-Cookie header(s) include Secure, HttpOnly, and SameSite.",
+                "why_it_matters": "Proper cookie flags protect sessions from XSS theft, CSRF, and plaintext leakage.",
+                "recommendation": "Keep enforcing Secure, HttpOnly, and SameSite across all session cookies.",
+                "evidence": {"cookies": cookies},
+            })
+
+    # 9. Server / Version Information Disclosure (Informational)
+    disclosure = result.get("disclosure", {})
+    leaked_versions = {
+        k: v
+        for k, v in disclosure.items()
+        if k in ("x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator")
+        or (k == "server" and any(ch.isdigit() for ch in v))
+    }
+    if leaked_versions:
+        findings.append({
+            "id": "info_disclosure",
+            "category": "browser_defense",
+            "title": "Server or runtime version disclosed in headers",
+            "severity": "warning",
             "summary": (
-                "Your website does not currently send a "
-                "Permissions-Policy header."
+                "Response headers reveal technology/version details: "
+                + ", ".join(f"{k}={v}" for k, v in leaked_versions.items())
             ),
-            "why_it_matters": (
-                "Permissions Policy provides an additional layer of "
-                "control over browser features available to web pages."
+            "why_it_matters": "Exposing exact software versions helps attackers target known CVEs.",
+            "recommendation": "Strip X-Powered-By and suppress detailed Server version banners.",
+            "fix_snippet": {
+                "language": "nginx",
+                "label": "NGINX / EXPRESS HARDENING",
+                "code": "server_tokens off;\n# Express.js: app.disable('x-powered-by');",
+            },
+            "evidence": {"disclosure": disclosure, "cdn_waf": result.get("cdn_waf", [])},
+        })
+    else:
+        cdn = result.get("cdn_waf", [])
+        findings.append({
+            "id": "info_disclosure",
+            "category": "browser_defense",
+            "title": "Minimal server header disclosure",
+            "severity": "info",
+            "summary": (
+                "No detailed runtime versions (like X-Powered-By or numbered Server banners) were leaked."
+                + (f" Edge/CDN detected: {', '.join(cdn)}." if cdn else "")
             ),
-            "recommendation": (
-                "Ask your website developer whether a Permissions-Policy "
-                "should be configured for your website."
-            ),
+            "why_it_matters": "Minimizing header banners reduces passive reconnaissance surface.",
+            "recommendation": "Continue hiding framework versions in production responses.",
+            "evidence": {"disclosure": disclosure, "cdn_waf": cdn},
         })
 
     return findings
