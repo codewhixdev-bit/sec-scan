@@ -229,6 +229,7 @@ class TestAPIEndpoints(unittest.TestCase):
 
     def test_cors_allows_vercel_preview_and_localhost(self):
         for origin in [
+            "https://sec-scan.codewhix.lol",
             "https://sec-scan-iota.vercel.app",
             "https://sec-scan-git-main-codewhix.vercel.app",
             "http://localhost:5174",

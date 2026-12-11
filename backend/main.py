@@ -31,9 +31,15 @@ rate_limiter = RateLimiter(max_requests=20, window_seconds=60)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://sec-scan.codewhix.lol",
+        "https://www.sec-scan.codewhix.lol",
         "https://sec-scan-iota.vercel.app",
     ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$|^https://sec-scan[a-z0-9-]*\.vercel\.app$",
+    allow_origin_regex=(
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+        r"|^https://sec-scan[a-z0-9-]*\.vercel\.app$"
+        r"|^https://([a-z0-9-]+\.)?codewhix\.lol$"
+    ),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
