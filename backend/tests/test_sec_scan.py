@@ -227,6 +227,23 @@ class TestAPIEndpoints(unittest.TestCase):
         resp = self.client.post("/api/scans", json={"domain": "https://example.com"})
         self.assertEqual(resp.status_code, 422)
 
+    def test_cors_allows_vercel_preview_and_localhost(self):
+        for origin in [
+            "https://sec-scan-iota.vercel.app",
+            "https://sec-scan-git-main-codewhix.vercel.app",
+            "http://localhost:5174",
+        ]:
+            resp = self.client.options(
+                "/api/scans",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type",
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("access-control-allow-origin"), origin)
+
 
 if __name__ == "__main__":
     unittest.main()
