@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getLetterGrade } from "../utils/scanInsights";
+import { useIsMac } from "../hooks/useIsMac";
+import { getGradeTone, getLetterGrade } from "../utils/scanInsights";
 
 const DOMAIN_LIKE = /^[a-z0-9.-]+\.[a-z]{2,}$/i;
 
@@ -12,10 +13,12 @@ export default function CommandPalette({
   onSelectHistory,
   onNewScan,
   onOpenCompare,
+  onOpenVerify,
   onFilterSeverity,
   onFilterCompliance,
   onSwitchTab,
 }) {
+  const isMac = useIsMac();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef(null);
@@ -30,138 +33,129 @@ export default function CommandPalette({
     return () => clearTimeout(t);
   }, [isOpen]);
 
-  const actions = useMemo(() => {
+  const sections = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
-    const list = [];
+    const groups = [];
 
+    const quickItems = [];
     if (trimmed && DOMAIN_LIKE.test(trimmed)) {
-      list.push({
+      quickItems.push({
         id: `scan-${trimmed}`,
-        group: "QUICK SCAN",
-        label: `SCAN DOMAIN: ${trimmed}`,
-        hint: "RUN DIAGNOSTIC",
-        run: () => onRunScan(trimmed),
+        label: `Scan typed domain: ${trimmed}`,
+        hint: "Run audit",
+        run: () => onRunScan?.(trimmed),
+      });
+    } else {
+      quickItems.push({
+        id: "action-new-scan",
+        label: "Switch to Single Scan View",
+        hint: "Target bar",
+        run: () => onNewScan?.(),
       });
     }
 
+    quickItems.push(
+      {
+        id: "action-compare",
+        label: "Compare Two Domains",
+        hint: "2-domain delta",
+        run: () => onOpenCompare?.(),
+      },
+      {
+        id: "action-verify",
+        label: "Verify Signed Report",
+        hint: "Ed25519 check",
+        run: () => onOpenVerify?.(),
+      },
+      {
+        id: "action-reset",
+        label: "Reset Current Target",
+        hint: "Clear view",
+        run: () => onNewScan?.(),
+      }
+    );
+
     if (hasResult) {
-      list.push(
+      quickItems.push(
         {
           id: "tab-findings",
-          group: "VIEW TAB",
-          label: "VIEW: FINDINGS EXPLORER",
-          hint: "ALL CHECKS",
+          label: "View Findings Explorer",
+          hint: "Checks",
           run: () => onSwitchTab?.("findings"),
         },
         {
           id: "tab-chains",
-          group: "VIEW TAB",
-          label: "VIEW: COMPOUND ATTACK CHAINS",
-          hint: "EXPLOIT PATHS",
+          label: "View Compound Attack Chains",
+          hint: "Exploit paths",
           run: () => onSwitchTab?.("chains"),
         },
         {
           id: "tab-topology",
-          group: "VIEW TAB",
-          label: "VIEW: TOPOLOGY & SUPPLY CHAIN",
-          hint: "ASN & BLAST RADIUS",
+          label: "View Topology & Supply Chain",
+          hint: "ASN & scripts",
           run: () => onSwitchTab?.("topology"),
         },
         {
           id: "tab-waterfall",
-          group: "VIEW TAB",
-          label: "VIEW: REDIRECT WATERFALL",
-          hint: "HOP TIMINGS",
+          label: "View Redirect Waterfall",
+          hint: "Hop timings",
           run: () => onSwitchTab?.("waterfall"),
         },
         {
-          id: "sev-all",
-          group: "FILTER FINDINGS",
-          label: "SHOW ALL FINDINGS",
-          hint: "SEVERITY: ALL",
-          run: () => onFilterSeverity("all"),
-        },
-        {
           id: "sev-crit",
-          group: "FILTER FINDINGS",
-          label: "FILTER CRITICAL ISSUES ONLY",
-          hint: "SEVERITY: CRITICAL",
-          run: () => onFilterSeverity("critical"),
+          label: "Filter Critical Findings",
+          hint: "Severity",
+          run: () => onFilterSeverity?.("critical"),
         },
         {
           id: "sev-warn",
-          group: "FILTER FINDINGS",
-          label: "FILTER WARNINGS ONLY",
-          hint: "SEVERITY: WARNING",
-          run: () => onFilterSeverity("warning"),
-        },
-        {
-          id: "sev-info",
-          group: "FILTER FINDINGS",
-          label: "FILTER SECURE / PASSING",
-          hint: "SEVERITY: SECURE",
-          run: () => onFilterSeverity("info"),
+          label: "Filter Warning Findings",
+          hint: "Severity",
+          run: () => onFilterSeverity?.("warning"),
         },
         {
           id: "comp-owasp",
-          group: "COMPLIANCE",
-          label: "FILTER: OWASP TOP 10",
-          hint: "A02 / A05 / A06",
+          label: "Filter OWASP Top 10 Gaps",
+          hint: "Compliance",
           run: () => onFilterCompliance?.("owasp"),
-        },
-        {
-          id: "comp-pci",
-          group: "COMPLIANCE",
-          label: "FILTER: PCI-DSS v4.0",
-          hint: "REQ 4.2 / 6.4",
-          run: () => onFilterCompliance?.("pci_dss"),
-        },
-        {
-          id: "comp-soc2",
-          group: "COMPLIANCE",
-          label: "FILTER: SOC2 BASELINE",
-          hint: "CC6 / CC7",
-          run: () => onFilterCompliance?.("soc2"),
         }
       );
     }
 
-    list.push({
-      id: "mode-single",
-      group: "WORKSPACE",
-      label: "SWITCH TO SINGLE SCAN VIEW",
-      hint: "RESET TARGET",
-      run: onNewScan,
-    });
+    const filteredQuick = trimmed
+      ? quickItems.filter(
+          (item) =>
+            item.id.startsWith("scan-") ||
+            item.label.toLowerCase().includes(trimmed) ||
+            item.hint.toLowerCase().includes(trimmed)
+        )
+      : quickItems;
 
-    if (history.length >= 2) {
-      list.push({
-        id: "mode-compare",
-        group: "WORKSPACE",
-        label: `COMPARE RECENT DOMAINS (${history[0].domain} vs ${history[1].domain})`,
-        hint: "2-DOMAIN DELTA",
-        run: onOpenCompare,
-      });
+    if (filteredQuick.length > 0) {
+      groups.push({ title: "Quick Actions", items: filteredQuick });
     }
 
-    for (const item of history) {
-      list.push({
-        id: `hist-${item.domain}`,
-        group: "RECENT TARGETS",
-        label: item.domain,
-        hint: `${getLetterGrade(item.score)} · ${item.score}/100`,
-        run: () => onSelectHistory(item),
-      });
+    const recentItems = (history || [])
+      .map((item) => {
+        const grade = getLetterGrade(item.score);
+        return {
+          id: `hist-${item.domain}`,
+          label: item.domain,
+          grade,
+          gradeTone: getGradeTone(grade),
+          score: item.score,
+          run: () => onSelectHistory?.(item),
+        };
+      })
+      .filter((item) =>
+        !trimmed ? true : item.label.toLowerCase().includes(trimmed)
+      );
+
+    if (recentItems.length > 0) {
+      groups.push({ title: "Recent Audits", items: recentItems });
     }
 
-    if (!trimmed) return list;
-
-    return list.filter(
-      (a) =>
-        a.id.startsWith("scan-") ||
-        a.label.toLowerCase().includes(trimmed) ||
-        a.group.toLowerCase().includes(trimmed)
-    );
+    return groups;
   }, [
     query,
     hasResult,
@@ -170,14 +164,20 @@ export default function CommandPalette({
     onSelectHistory,
     onNewScan,
     onOpenCompare,
+    onOpenVerify,
     onFilterSeverity,
     onFilterCompliance,
     onSwitchTab,
   ]);
 
+  const flatActions = useMemo(
+    () => sections.flatMap((sec) => sec.items),
+    [sections]
+  );
+
   if (!isOpen) return null;
 
-  const safeIndex = Math.min(activeIndex, Math.max(0, actions.length - 1));
+  const safeIndex = Math.min(activeIndex, Math.max(0, flatActions.length - 1));
 
   const handleKeyDown = (e) => {
     if (e.key === "Escape") {
@@ -185,64 +185,112 @@ export default function CommandPalette({
       onClose();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveIndex((i) => (actions.length ? (i + 1) % actions.length : 0));
+      setActiveIndex((i) =>
+        flatActions.length ? (i + 1) % flatActions.length : 0
+      );
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setActiveIndex((i) =>
-        actions.length ? (i - 1 + actions.length) % actions.length : 0
+        flatActions.length
+          ? (i - 1 + flatActions.length) % flatActions.length
+          : 0
       );
-    } else if (e.key === "Enter" && actions[safeIndex]) {
+    } else if (e.key === "Enter" && flatActions[safeIndex]) {
       e.preventDefault();
-      actions[safeIndex].run();
+      flatActions[safeIndex].run();
       onClose();
     }
   };
 
+  let runningIndex = 0;
+
   return (
-    <div className="modal-backdrop no-print" onClick={onClose}>
+    <div
+      className="cmdk-backdrop no-print"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="SEC//SCAN Command Palette"
+    >
       <div
-        className="palette-modal"
+        className="cmdk-dialog"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
-        <div className="palette-input-row">
-          <span className="input-prefix">&gt;</span>
+        <div className="cmdk-input-row">
+          <svg
+            className="cmdk-search-icon"
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
           <input
             ref={inputRef}
             type="text"
+            className="cmdk-input"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
               setActiveIndex(0);
             }}
-            placeholder="TYPE A DOMAIN TO SCAN OR SEARCH COMMANDS..."
+            placeholder="Type a domain to scan or search actions..."
+            aria-label="Command palette search"
           />
-          <span className="palette-esc">ESC</span>
+          <kbd className="cmdk-kbd">ESC</kbd>
         </div>
 
-        <div className="palette-list">
-          {actions.length === 0 && (
-            <div className="palette-empty">NO MATCHING COMMANDS OR TARGETS</div>
+        <div className="cmdk-list">
+          {flatActions.length === 0 && (
+            <div className="cmdk-empty">No matching actions or targets.</div>
           )}
 
-          {actions.map((item, idx) => (
-            <button
-              type="button"
-              key={item.id}
-              className={`palette-item ${idx === safeIndex ? "active" : ""}`}
-              onMouseEnter={() => setActiveIndex(idx)}
-              onClick={() => {
-                item.run();
-                onClose();
-              }}
-            >
-              <div>
-                <span className="palette-group">{item.group}</span>
-                <span className="palette-label">{item.label}</span>
-              </div>
-              <span className="palette-hint">{item.hint}</span>
-            </button>
+          {sections.map((section) => (
+            <div key={section.title} className="cmdk-section">
+              <div className="cmdk-section-header">{section.title}</div>
+              {section.items.map((item) => {
+                const idx = runningIndex++;
+                const isActive = idx === safeIndex;
+                return (
+                  <button
+                    type="button"
+                    key={item.id}
+                    className={`cmdk-row ${isActive ? "is-active" : ""}`}
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={() => {
+                      item.run();
+                      onClose();
+                    }}
+                  >
+                    <span className="cmdk-row-label">{item.label}</span>
+                    {item.grade ? (
+                      <span className="cmdk-row-right">
+                        <span className={`cmdk-grade tone-${item.gradeTone}`}>
+                          {item.grade}
+                        </span>
+                        <span className="cmdk-row-hint">{item.score}/100</span>
+                      </span>
+                    ) : (
+                      <span className="cmdk-row-hint">{item.hint}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           ))}
+        </div>
+
+        <div className="cmdk-footer">
+          <span>↑↓ Navigate · ↵ Select · ESC Close</span>
+          <span>Toggle: {isMac ? "⌘ K" : "Ctrl K"}</span>
         </div>
       </div>
     </div>

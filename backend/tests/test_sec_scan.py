@@ -34,7 +34,9 @@ from app.findings.dns import (
 )
 from app.findings.dns_security import (
     interpret_asn_info,
+    interpret_caa,
     interpret_ct_logs,
+    interpret_ns_redundancy,
     interpret_subdomain_takeover,
 )
 from app.findings.exposure import interpret_exposure
@@ -49,7 +51,12 @@ from app.scanners.content import (
     scan_text_for_secrets,
 )
 from app.scanners.dns import _count_spf_lookups, _parse_dkim_record
-from app.scanners.dns_security import match_cloud_provider, match_takeover_fingerprint
+from app.scanners.dns_security import (
+    analyze_ns_redundancy,
+    match_cloud_provider,
+    match_takeover_fingerprint,
+    parse_caa_records,
+)
 from app.scanners.domain_intel import (
     check_ct_logs,
     parse_ct_log_entries,
@@ -67,7 +74,12 @@ from app.scanners.exposure import (
     _is_valid_sitemap_xml,
     parse_security_txt,
 )
-from app.scanners.headers import _parse_cookies, _parse_csp, _parse_hsts
+from app.scanners.headers import (
+    _parse_cookies,
+    _parse_csp,
+    _parse_hsts,
+    detect_waf_challenge,
+)
 from app.scanners.http_client import (
     MAX_STREAM_BYTES,
     PinnedAsyncHTTPTransport,
@@ -584,9 +596,13 @@ class TestScoring(unittest.TestCase):
                 "status",
                 "summary",
                 "remediation",
+                "current_value",
+                "recommended_value",
                 "raw_telemetry",
             ):
                 self.assertIn(required_key, finding)
+                self.assertTrue(str(finding["current_value"]).strip())
+                self.assertTrue(str(finding["recommended_value"]).strip())
 
 
 class TestAPIEndpointsAndHardening(unittest.TestCase):
@@ -598,7 +614,15 @@ class TestAPIEndpointsAndHardening(unittest.TestCase):
     def test_health_endpoint(self):
         resp = self.client.get("/health")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["status"], "online")
+        body = resp.json()
+        self.assertEqual(body["status"], "online")
+        self.assertEqual(body["version"], "4.1.0")
+        self.assertEqual(body["signing_algorithm"], "Ed25519")
+        self.assertEqual(body["quota"]["limit"], 5)
+        self.assertEqual(body["quota"]["remaining"], 5)
+        self.assertIn("T", body["quota"]["reset_at"])
+        self.assertEqual(resp.headers.get("X-RateLimit-Limit"), "5")
+        self.assertEqual(resp.headers.get("X-RateLimit-Remaining"), "5")
 
     @patch("main.run_scan", new_callable=AsyncMock)
     def test_cache_hit_does_not_deduct_daily_quota(self, mock_run_scan):
@@ -1105,21 +1129,195 @@ class TestAPIEndpointsAndHardening(unittest.TestCase):
         self.assertIn("verification", report)
         self.assertEqual(report["verification"]["algorithm"], "Ed25519")
 
-        # Verify fresh report -> valid=True
+        # Verify fresh report -> valid=True, registered=True
         v_fresh = self.client.post("/api/verify", json=report)
         self.assertEqual(v_fresh.status_code, 200)
-        self.assertTrue(v_fresh.json()["valid"])
+        v_body = v_fresh.json()
+        self.assertTrue(v_body["valid"])
+        self.assertTrue(v_body["registered"])
+        self.assertEqual(v_body["domain"], "example.com")
+        self.assertEqual(v_body["score"], 85)
+        self.assertEqual(v_body["grade"], "A")
+        self.assertTrue(v_body["issued_at"])
 
-        # Cached copy also verifies valid=True despite meta.cached=True
+        # Cached copy also verifies valid=True, registered=True despite meta.cached=True
         cached_report = self.client.post("/api/scans", json={"domain": "example.com"}).json()
         self.assertTrue(cached_report["meta"]["cached"])
-        v_cached = self.client.post("/api/verify", json=cached_report)
-        self.assertTrue(v_cached.json()["valid"])
+        v_cached = self.client.post("/api/verify", json=cached_report).json()
+        self.assertTrue(v_cached["valid"])
+        self.assertTrue(v_cached["registered"])
 
-        # Tampering with score breaks signature -> valid=False
+        # Missing Redis registry entry -> valid=True but registered=False
+        sha = report["verification"]["payload_sha256"]
+        asyncio.run(self.store.delete(f"proof:{sha}"))
+        v_unreg = self.client.post("/api/verify", json=report).json()
+        self.assertTrue(v_unreg["valid"])
+        self.assertFalse(v_unreg["registered"])
+
+        # Tampering with score breaks signature -> valid=False, registered=False
         tampered = {**report, "score": 100}
-        v_tampered = self.client.post("/api/verify", json=tampered)
-        self.assertFalse(v_tampered.json()["valid"])
+        v_tampered = self.client.post("/api/verify", json=tampered).json()
+        self.assertFalse(v_tampered["valid"])
+        self.assertFalse(v_tampered["registered"])
+
+    @patch("main.run_scan", new_callable=AsyncMock)
+    def test_health_quota_tracking_without_incrementing(self, mock_run_scan):
+        mock_run_scan.side_effect = lambda d, **kw: _mock_scan_payload(d)
+        # /health must never deduct quota across repeated calls
+        self.assertEqual(self.client.get("/health").json()["quota"]["remaining"], 5)
+        self.assertEqual(self.client.get("/health").json()["quota"]["remaining"], 5)
+        # Run 1 uncached scan -> remaining drops to 4
+        self.assertEqual(
+            self.client.post("/api/scans", json={"domain": "quota-check.com"}).status_code,
+            200,
+        )
+        h_after = self.client.get("/health").json()
+        self.assertEqual(h_after["quota"]["remaining"], 4)
+
+    @patch("main.run_scan", new_callable=AsyncMock)
+    def test_cors_headers_preserved_on_429_and_403_errors(self, mock_run_scan):
+        mock_run_scan.side_effect = lambda d, **kw: _mock_scan_payload(d)
+        prod_app = create_app(
+            settings=_dev_settings(
+                env="production",
+                turnstile_secret_key="secret-123",
+                allowed_origins=["https://sec-scan.codewhix.lol"],
+            ),
+            store=InMemoryTTLStore(),
+        )
+        prod_client = TestClient(prod_app)
+
+        # 403 Turnstile rejection from allowed origin MUST carry ACAO & rate headers
+        r_403 = prod_client.post(
+            "/api/scans",
+            json={"domain": "example.com"},
+            headers={"Origin": "https://sec-scan.codewhix.lol"},
+        )
+        self.assertEqual(r_403.status_code, 403)
+        self.assertEqual(
+            r_403.headers.get("access-control-allow-origin"),
+            "https://sec-scan.codewhix.lol",
+        )
+        self.assertEqual(r_403.headers.get("x-ratelimit-limit"), "5")
+
+        # 429 Burst limit from allowed origin MUST carry ACAO, X-RateLimit-*, and Retry-After
+        with patch("main.verify_turnstile_token", new_callable=AsyncMock):
+            no_turnstile_app = create_app(
+                settings=_dev_settings(
+                    env="production",
+                    turnstile_secret_key="",
+                    allowed_origins=["https://sec-scan.codewhix.lol"],
+                ),
+                store=InMemoryTTLStore(),
+            )
+            c = TestClient(no_turnstile_app)
+            origin_hdr = {"Origin": "https://sec-scan.codewhix.lol"}
+            self.assertEqual(
+                c.post("/api/scans", json={"domain": "a.com"}, headers=origin_hdr).status_code,
+                200,
+            )
+            self.assertEqual(
+                c.post("/api/scans", json={"domain": "b.com"}, headers=origin_hdr).status_code,
+                200,
+            )
+            r_429 = c.post("/api/scans", json={"domain": "c.com"}, headers=origin_hdr)
+            self.assertEqual(r_429.status_code, 429)
+            self.assertEqual(
+                r_429.headers.get("access-control-allow-origin"),
+                "https://sec-scan.codewhix.lol",
+            )
+            self.assertIn("Retry-After", r_429.headers)
+            self.assertEqual(r_429.headers.get("x-ratelimit-limit"), "5")
+            self.assertEqual(r_429.headers.get("x-ratelimit-remaining"), "3")
+
+    def test_waf_bot_challenge_detection_and_header_annotation(self):
+        cf_waf = detect_waf_challenge(
+            403,
+            httpx.Headers({"server": "cloudflare", "cf-mitigated": "challenge"}),
+            "<html><title>Just a moment...</title></html>",
+        )
+        self.assertTrue(cf_waf["waf_challenge_detected"])
+        self.assertEqual(cf_waf["waf_provider"], "Cloudflare")
+
+        ak_waf = detect_waf_challenge(
+            403,
+            httpx.Headers({"server": "AkamaiGHost"}),
+            "Access Denied. Reference #18.1234abcd",
+        )
+        self.assertTrue(ak_waf["waf_challenge_detected"])
+        self.assertEqual(ak_waf["waf_provider"], "Akamai")
+
+        aws_waf = detect_waf_challenge(
+            405,
+            httpx.Headers({"x-amzn-waf-action": "captcha"}),
+            "",
+        )
+        self.assertTrue(aws_waf["waf_challenge_detected"])
+        self.assertEqual(aws_waf["waf_provider"], "AWS WAF")
+
+        findings = interpret_headers({
+            "available": True,
+            "status_code": 403,
+            "headers": {k: {"present": False, "value": None} for k in [
+                "strict-transport-security",
+                "content-security-policy",
+                "x-content-type-options",
+                "referrer-policy",
+                "permissions-policy",
+                "x-frame-options",
+                "cross-origin-opener-policy",
+                "cross-origin-resource-policy",
+                "cross-origin-embedder-policy",
+            ]},
+            "parsed": {"hsts": {"present": False}, "csp": {"present": False, "has_frame_ancestors": False}},
+            "cookies": [],
+            "disclosure": {"server": "cloudflare"},
+            "cdn_waf": ["Cloudflare"],
+            "cors": {},
+            "waf_challenge_detected": True,
+            "waf_challenge": cf_waf,
+        })
+        csp_f = [f for f in findings if f["id"] == "csp"][0]
+        self.assertTrue(csp_f["evidence"]["waf_challenge_detected"])
+        self.assertEqual(csp_f["evidence"]["waf_provider"], "Cloudflare")
+        self.assertIn("Cloudflare", csp_f["summary"])
+        self.assertEqual(csp_f["current_value"], "MISSING")
+        self.assertIn("Content-Security-Policy", csp_f["recommended_value"])
+
+    def test_ns_redundancy_and_caa_iodef_parsing(self):
+        # Single NS -> WARNING
+        single_ns = analyze_ns_redundancy(["ns1.example.com."], {"ns1.example.com": ["198.51.100.10"]})
+        f_single = interpret_ns_redundancy(single_ns)
+        self.assertEqual(f_single["status"], "WARNING")
+
+        # Same /24 subnet -> WARNING
+        same_sub = analyze_ns_redundancy(
+            ["ns1.example.com", "ns2.example.com"],
+            {"ns1.example.com": ["198.51.100.10"], "ns2.example.com": ["198.51.100.20"]},
+        )
+        f_same = interpret_ns_redundancy(same_sub)
+        self.assertEqual(f_same["status"], "WARNING")
+
+        # Diverse /24 subnets -> SECURE
+        diverse_ns = analyze_ns_redundancy(
+            ["ns1.example.com", "ns2.example.com"],
+            {"ns1.example.com": ["198.51.100.10"], "ns2.example.com": ["203.0.113.20"]},
+        )
+        f_ok = interpret_ns_redundancy(diverse_ns)
+        self.assertEqual(f_ok["status"], "SECURE")
+
+        # CAA parser for issue, issuewild, and iodef
+        caa_parsed = parse_caa_records([
+            '0 issue "letsencrypt.org"',
+            '0 issuewild "digicert.com"',
+            '0 iodef "mailto:security@example.com"',
+        ])
+        self.assertEqual(caa_parsed["issue"], ["letsencrypt.org"])
+        self.assertEqual(caa_parsed["issuewild"], ["digicert.com"])
+        self.assertEqual(caa_parsed["iodef"], ["mailto:security@example.com"])
+        f_caa = interpret_caa({"present": True, "records": ['0 iodef "mailto:security@example.com"'], **caa_parsed})
+        self.assertEqual(f_caa["status"], "SECURE")
+        self.assertIn("mailto:security@example.com", f_caa["summary"])
 
 
 if __name__ == "__main__":

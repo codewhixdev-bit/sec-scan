@@ -61,8 +61,120 @@ def update_summary(severity: str | None, counters: dict) -> None:
         counters["not_checked"] += 1
 
 
+def _derive_finding_diff(finding: dict) -> tuple[str, str]:
+    """Derive human-readable (current_value, recommended_value) diff strings for any finding."""
+    fid = finding.get("id")
+    ev = finding.get("evidence") or finding.get("raw_telemetry") or {}
+    sev = finding.get("severity", "info")
+
+    if fid == "tls":
+        if not ev.get("valid"):
+            curr = "INVALID / UNREACHABLE"
+        else:
+            ver = ev.get("tls_version") or "Unknown"
+            cipher = ev.get("cipher_suite") or ""
+            legacy = ev.get("legacy_tls_supported") or []
+            curr = f"{ver}{f' ({cipher})' if cipher else ''}{f' [legacy: {chr(44).join(legacy)}]' if legacy else ''}"
+        return curr, "TLSv1.3 (modern AEAD + PQC KEM, TLS 1.0/1.1 disabled)"
+
+    if fid == "spf":
+        recs = ev.get("records") or []
+        return (recs[0] if recs else "MISSING"), 'v=spf1 include:_spf.yourprovider.com -all'
+
+    if fid == "dmarc":
+        recs = ev.get("records") or []
+        return (recs[0] if recs else "MISSING"), 'v=DMARC1; p=reject; sp=reject; adkim=s; aspf=s'
+
+    if fid == "dkim":
+        selectors = ev.get("active_selectors") or []
+        return (", ".join(selectors) if selectors else "MISSING"), "2048-bit RSA or Ed25519 DKIM key under <selector>._domainkey"
+
+    if fid == "email_spoofing_matrix":
+        m = ev.get("spoofing_matrix") or {}
+        return (
+            f"Direct={m.get('direct_domain_spoofing', 'UNKNOWN')}, Sub={m.get('subdomain_spoofing', 'UNKNOWN')}",
+            "Direct=PROTECTED, Sub=PROTECTED, Parked=PROTECTED",
+        )
+
+    if fid == "email_transport":
+        flags = [k for k in ("mta_sts_present", "tls_rpt_present", "bimi_present") if ev.get(k)]
+        return (", ".join(flags) if flags else "MISSING"), "MTA-STS (v=STSv1) + TLS-RPT (v=TLSRPTv1)"
+
+    if fid == "dnssec":
+        recs = ev.get("records") or []
+        return (recs[0] if recs else "MISSING"), "Valid DS delegation record published at registrar"
+
+    if fid == "subdomain_takeover":
+        vuln = ev.get("vulnerable") or []
+        if vuln:
+            return f"{vuln[0].get('host')} -> {vuln[0].get('cname')}", "Remove dangling CNAME or claim cloud target"
+        return "NO DANGLING CNAMES", "No unclaimed external cloud CNAMEs"
+
+    if fid == "ct_logs":
+        subs = ev.get("subdomains") or []
+        issuers = ev.get("issuers") or []
+        return (
+            f"{len(subs)} subdomain(s), {len(issuers)} CA(s)" if ev.get("available") else "UNAVAILABLE"
+        ), "Authorized CAs only in public Certificate Transparency logs"
+
+    if fid == "asn_intel":
+        return (
+            f"AS{ev.get('asn')} ({ev.get('org_name') or 'Unknown'})" if ev.get("available") else "UNAVAILABLE"
+        ), "Expected CDN/origin Autonomous System and BGP prefix"
+
+    if fid == "exposed_files":
+        exposed = [k for k in ("git_exposed", "env_exposed", "ds_store_exposed") if ev.get(k)]
+        return (", ".join(exposed) if exposed else "BLOCKED (404/403)"), "Deny public HTTP access to /.git, /.env, /.DS_Store"
+
+    if fid == "exposed_api_specs":
+        specs = ev.get("exposed_api_specs") or []
+        return (", ".join(specs) if specs else "NOT EXPOSED"), "Disable or authenticate OpenAPI/Swagger routes in production"
+
+    if fid == "security_txt":
+        return (
+            ev.get("expires") or ("PRESENT" if ev.get("present") else "MISSING")
+        ), "Published /.well-known/security.txt with future Expires (>14d)"
+
+    if fid == "mixed_content":
+        cnt = ev.get("mixed_content_count", 0)
+        return (f"{cnt} http:// asset(s)" if cnt else "0 http:// assets"), "All subresources served over https://"
+
+    if fid == "sri":
+        miss = len(ev.get("scripts_missing_sri") or []) + len(ev.get("styles_missing_sri") or [])
+        return (f"{miss} tag(s) missing integrity=" if miss else "ALL PINNED / NONE MISSING"), 'integrity="sha384-..." crossorigin="anonymous"'
+
+    if fid == "tech_stack":
+        outdated = ev.get("outdated_libraries") or []
+        if outdated:
+            return ", ".join(f"{x.get('library')} {x.get('version')}" for x in outdated), "Patched jQuery (>=3.5.0) & Bootstrap (>=4.3.1)"
+        fw = ev.get("frameworks") or []
+        return (", ".join(fw) if fw else "NO LEGACY JS DETECTED"), "Up-to-date frameworks without leaked generator tags"
+
+    if fid == "js_bundle_secrets":
+        secrets = ev.get("secrets_found") or []
+        return (f"{len(secrets)} potential key(s) detected" if secrets else "0 SECRETS FOUND"), "Zero hardcoded API keys or service tokens in client JS"
+
+    if fid == "supply_chain":
+        return (
+            f"Trust {ev.get('trust_score', 100)}/100 ({ev.get('vendor_count', 0)} vendors)"
+        ), "Minimal external vendors with SRI integrity enforcement"
+
+    fix = finding.get("fix_snippet")
+    rec_fallback = (
+        fix.get("code")
+        if isinstance(fix, dict) and fix.get("code")
+        else (finding.get("recommendation") or "Maintain hardened configuration")
+    )
+    curr_fallback = (
+        "SECURE"
+        if sev == "info"
+        else ("MISCONFIGURED" if sev in ("warning", "critical") else "OBSERVED")
+    )
+    return curr_fallback, str(rec_fallback)
+
+
 def _normalize_finding(finding: dict) -> dict:
-    """Ensure every finding includes UI keys, unified schema keys, and compliance tags."""
+    """Ensure every finding includes UI keys, unified schema keys, diff fields, and compliance tags."""
     severity = finding.get("severity", "info")
     if "status" not in finding:
         finding["status"] = SEVERITY_TO_STATUS.get(severity, "INFO")
@@ -72,6 +184,10 @@ def _normalize_finding(finding: dict) -> dict:
         finding["raw_telemetry"] = finding["evidence"]
     if "compliance" not in finding:
         finding["compliance"] = get_finding_compliance(finding.get("id"))
+    if not finding.get("current_value") or not finding.get("recommended_value"):
+        curr_def, rec_def = _derive_finding_diff(finding)
+        finding.setdefault("current_value", curr_def)
+        finding.setdefault("recommended_value", rec_def)
     return finding
 
 
@@ -91,6 +207,7 @@ def _collect_findings(checks: dict) -> list[dict]:
         "email_transport",
         "dnssec",
         "caa",
+        "ns_redundancy",
         "subdomain_takeover",
         "ct_logs",
         "asn_intel",

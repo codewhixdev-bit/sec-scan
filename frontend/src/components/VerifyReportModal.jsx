@@ -100,17 +100,12 @@ export default function VerifyReportModal({ isOpen, onClose, apiUrl }) {
           </button>
         </form>
 
-        {error && (
-          <div className="error-message">
-            <span>!</span>
-            {error}
-          </div>
-        )}
+        {error && <div className="alert-banner alert-error">{error}</div>}
 
         {result && (
           <div
-            className={`verify-result-box ${
-              result.valid ? "verify-valid" : "verify-invalid"
+            className={`verify-result ${
+              result.valid ? "is-valid" : "is-invalid"
             }`}
           >
             <strong>
@@ -118,9 +113,18 @@ export default function VerifyReportModal({ isOpen, onClose, apiUrl }) {
                 ? "✓ CRYPTOGRAPHIC PROOF VALID (TAMPER-FREE)"
                 : "✕ SIGNATURE INVALID OR REPORT TAMPERED"}
             </strong>
-            <span>DOMAIN: {result.domain || "N/A"}</span>
+            <span>
+              REGISTRY:{" "}
+              {result.registered
+                ? "VERIFIED IN REDIS PROOF REGISTRY"
+                : "NOT FOUND IN SERVER REGISTRY"}
+            </span>
+            <span>
+              TARGET: {result.domain || "N/A"} · SCORE:{" "}
+              {result.score ?? "N/A"}/100 ({result.grade || "—"})
+            </span>
             <span>ISSUED: {result.issued_at || "N/A"}</span>
-            <span>SHA-256: {result.sha256 || "N/A"}</span>
+            <span className="mono">SHA-256: {result.sha256 || "N/A"}</span>
           </div>
         )}
       </div>

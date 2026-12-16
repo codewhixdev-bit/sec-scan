@@ -98,22 +98,134 @@ async def check_dnssec(domain: str) -> dict:
         return {"check": "dnssec", "enabled": False, "records": [], "error": str(exc)}
 
 
+def parse_caa_records(records: list[str]) -> dict:
+    """Parse CAA records into structured issue, issuewild, and iodef lists."""
+    issue: list[str] = []
+    issuewild: list[str] = []
+    iodef: list[str] = []
+
+    for rec in records:
+        parts = rec.split(None, 2)
+        if len(parts) != 3:
+            continue
+        tag = parts[1].strip().lower()
+        val = parts[2].strip().strip('"').strip()
+        if not val:
+            continue
+        if tag == "issue":
+            issue.append(val)
+        elif tag == "issuewild":
+            issuewild.append(val)
+        elif tag == "iodef":
+            iodef.append(val)
+
+    return {
+        "issuers": sorted(set(issue + issuewild)),
+        "issue": sorted(set(issue)),
+        "issuewild": sorted(set(issuewild)),
+        "iodef": sorted(set(iodef)),
+    }
+
+
+def _extract_ns_provider(ns_host: str) -> str:
+    parts = ns_host.strip(".").lower().split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return ns_host.strip(".").lower()
+
+
+def analyze_ns_redundancy(
+    nameservers: list[str],
+    ns_ips: dict[str, list[str]] | None = None,
+) -> dict:
+    """Evaluate authoritative nameserver count, provider hints, and /24 subnet diversity."""
+    clean_ns = sorted({ns.strip().rstrip(".").lower() for ns in nameservers if ns and ns.strip()})
+    ips_map = ns_ips or {}
+    providers = sorted({_extract_ns_provider(ns) for ns in clean_ns})
+
+    subnets_24: set[str] = set()
+    for ns in clean_ns:
+        for ip in ips_map.get(ns, []):
+            parts = ip.strip().split(".")
+            if len(parts) == 4:
+                subnets_24.add(".".join(parts[:3]) + ".0/24")
+
+    sorted_subnets = sorted(subnets_24)
+    ns_count = len(clean_ns)
+    has_multiple_ns = ns_count >= 2
+    single_subnet_warning = has_multiple_ns and len(sorted_subnets) == 1
+    has_diversity = has_multiple_ns and (
+        len(sorted_subnets) >= 2 if sorted_subnets else len(providers) >= 1
+    )
+
+    return {
+        "check": "ns_redundancy",
+        "nameservers": clean_ns,
+        "ns_count": ns_count,
+        "providers": providers,
+        "ns_ips": ips_map,
+        "subnets_24": sorted_subnets,
+        "has_multiple_ns": has_multiple_ns,
+        "single_subnet_warning": single_subnet_warning,
+        "has_subnet_diversity": has_diversity,
+        "error": None,
+    }
+
+
+async def check_ns_redundancy(
+    domain: str,
+    nameservers: list[str] | None = None,
+) -> dict:
+    """Resolve NS records and their IPv4 /24 subnets to audit DNS resilience."""
+    resolver = dns.asyncresolver.Resolver()
+    ns_list = list(nameservers or [])
+
+    if not ns_list:
+        candidates = [domain]
+        parts = domain.split(".")
+        if len(parts) > 2:
+            candidates.append(".".join(parts[-2:]))
+        for host in candidates:
+            try:
+                answers = await resolver.resolve(host, "NS", lifetime=4)
+                ns_list = sorted({ans.to_text().rstrip(".").lower() for ans in answers})
+                if ns_list:
+                    break
+            except Exception:
+                continue
+
+    async def _resolve_ns_ipv4(ns_host: str) -> tuple[str, list[str]]:
+        try:
+            ans = await resolver.resolve(ns_host, "A", lifetime=4)
+            return ns_host, sorted({a.address for a in ans})
+        except Exception:
+            return ns_host, []
+
+    if ns_list:
+        ip_pairs = await asyncio.gather(*[_resolve_ns_ipv4(ns) for ns in ns_list])
+        ns_ips = {ns: ips for ns, ips in ip_pairs}
+    else:
+        ns_ips = {}
+
+    return analyze_ns_redundancy(ns_list, ns_ips)
+
+
 async def check_caa(domain: str) -> dict:
-    """Check CAA records specifying allowed Certificate Authorities."""
+    """Check CAA records specifying allowed Certificate Authorities and iodef contacts."""
     resolver = dns.asyncresolver.Resolver()
     try:
         answers = await resolver.resolve(domain, "CAA", lifetime=5)
         records = [answer.to_text() for answer in answers]
-        issuers = []
-        for rec in records:
-            parts = rec.split(None, 2)
-            if len(parts) == 3 and parts[1].lower() in ("issue", "issuewild"):
-                issuers.append(parts[2].strip('"'))
+        parsed = parse_caa_records(records)
         return {
             "check": "caa",
             "present": len(records) > 0,
             "records": records,
-            "issuers": sorted(set(issuers)),
+            "issuers": parsed["issuers"],
+            "issue": parsed["issue"],
+            "issuewild": parsed["issuewild"],
+            "iodef": parsed["iodef"],
+            "has_iodef": len(parsed["iodef"]) > 0,
             "error": None,
         }
     except dns.resolver.NoAnswer:
@@ -122,6 +234,10 @@ async def check_caa(domain: str) -> dict:
             "present": False,
             "records": [],
             "issuers": [],
+            "issue": [],
+            "issuewild": [],
+            "iodef": [],
+            "has_iodef": False,
             "error": None,
         }
     except dns.resolver.NXDOMAIN:
@@ -130,6 +246,10 @@ async def check_caa(domain: str) -> dict:
             "present": False,
             "records": [],
             "issuers": [],
+            "issue": [],
+            "issuewild": [],
+            "iodef": [],
+            "has_iodef": False,
             "error": "Domain does not exist",
         }
     except dns.resolver.LifetimeTimeout:
@@ -138,6 +258,10 @@ async def check_caa(domain: str) -> dict:
             "present": False,
             "records": [],
             "issuers": [],
+            "issue": [],
+            "issuewild": [],
+            "iodef": [],
+            "has_iodef": False,
             "error": "DNS lookup timed out",
         }
     except Exception as exc:
@@ -146,6 +270,10 @@ async def check_caa(domain: str) -> dict:
             "present": False,
             "records": [],
             "issuers": [],
+            "issue": [],
+            "issuewild": [],
+            "iodef": [],
+            "has_iodef": False,
             "error": str(exc),
         }
 

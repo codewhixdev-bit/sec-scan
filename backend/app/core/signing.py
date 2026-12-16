@@ -11,6 +11,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from app.core.store import KeyValueStore
+
+PROOF_TTL_SECONDS = 30 * 86400  # 30 days
+
 
 def _load_ed25519_private_key(encoded_key: str) -> Ed25519PrivateKey:
     """
@@ -118,3 +122,53 @@ class AuditSigner:
                 "issued_at": issued_at,
                 "sha256": actual_sha256,
             }
+
+
+class ProofRegistry:
+    """Redis/TTL-backed registry of issued Ed25519 report hashes."""
+
+    def __init__(
+        self,
+        store: KeyValueStore,
+        ttl_seconds: int = PROOF_TTL_SECONDS,
+    ) -> None:
+        self.store = store
+        self.ttl_seconds = ttl_seconds
+
+    @staticmethod
+    def _key(sha256: str) -> str:
+        return f"proof:{sha256}"
+
+    async def register(
+        self,
+        domain: str,
+        score: int | float,
+        grade: str,
+        verification: dict,
+    ) -> None:
+        sha256 = str(verification.get("payload_sha256") or "")
+        if not sha256:
+            return
+        record = {
+            "domain": domain,
+            "score": int(round(score)) if isinstance(score, (int, float)) else 0,
+            "grade": grade,
+            "issued_at": verification.get("issued_at"),
+        }
+        await self.store.set(
+            self._key(sha256),
+            json.dumps(record),
+            ex=self.ttl_seconds,
+        )
+
+    async def lookup(self, sha256: str) -> dict | None:
+        if not sha256:
+            return None
+        raw = await self.store.get(self._key(sha256))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except json.JSONDecodeError:
+            return None

@@ -11,6 +11,7 @@ import DriftSparkline from "./components/DriftSparkline";
 import SupplyChainPanel from "./components/SupplyChainPanel";
 import TurnstileWidget from "./components/TurnstileWidget";
 import VerifyReportModal from "./components/VerifyReportModal";
+import { useIsMac } from "./hooks/useIsMac";
 import {
   downloadHardeningPack,
   downloadJsonReport,
@@ -41,6 +42,29 @@ const PRESET_DOMAINS = [
   "vercel.com",
   "github.com",
   "stripe.com",
+];
+
+const ENGINE_CAPABILITIES = [
+  {
+    id: "01",
+    title: "Transport & PQC TLS",
+    desc: "TLS 1.3, hybrid post-quantum key exchange, HTTP/3 & redirect waterfall.",
+  },
+  {
+    id: "02",
+    title: "Browser & Attack Chains",
+    desc: "CSP, HSTS, CORS credential leaks & compound exploit correlation.",
+  },
+  {
+    id: "03",
+    title: "Email Spoofing Matrix",
+    desc: "SPF lookup depth, DKIM selector discovery, DMARC & MTA-STS.",
+  },
+  {
+    id: "04",
+    title: "Supply Chain & Proofs",
+    desc: "3rd-party script ASNs, secret leak recon & Ed25519 signed reports.",
+  },
 ];
 
 const SEVERITY_LABELS = {
@@ -75,25 +99,39 @@ function loadHistory() {
 function loadQuota() {
   try {
     const raw = localStorage.getItem(QUOTA_KEY);
-    if (!raw) return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
+    if (!raw) return { limit: DAILY_LIMIT, remaining: null, resetAt: null };
     const parsed = JSON.parse(raw);
     if (
       parsed.resetAt &&
       Number(parsed.resetAt) * 1000 <= Date.now()
     ) {
-      return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
+      return { limit: DAILY_LIMIT, remaining: null, resetAt: null };
     }
     return {
       limit: Number(parsed.limit) || DAILY_LIMIT,
       remaining:
         parsed.remaining !== undefined && parsed.remaining !== null
           ? Number(parsed.remaining)
-          : DAILY_LIMIT,
+          : null,
       resetAt: parsed.resetAt ? Number(parsed.resetAt) : null,
     };
   } catch {
-    return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
+    return { limit: DAILY_LIMIT, remaining: null, resetAt: null };
   }
+}
+
+function formatRelativeTime(isoString, referenceMs) {
+  if (!isoString) return "Cached";
+  const parsed = Date.parse(isoString);
+  if (Number.isNaN(parsed)) return "Cached";
+  const diffSec = Math.max(0, Math.floor((referenceMs - parsed) / 1000));
+  if (diffSec < 60) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
 }
 
 function saveQuota(nextQuota) {
@@ -212,6 +250,28 @@ function FindingCard({ finding, highlighted }) {
         </div>
       )}
 
+      {finding.status !== "INFO" && (
+        <div className="finding-diff-box">
+          <div className="diff-line diff-current">
+            <span className="diff-prefix">- Current:</span>
+            <span className="diff-val">
+              {finding.current_value ||
+                (finding.severity === "info" ? "CONFIGURED" : "MISSING")}
+            </span>
+          </div>
+          <div className="diff-line diff-hardened">
+            <span className="diff-prefix">+ Hardened:</span>
+            <span className="diff-val">
+              {finding.recommended_value ||
+                finding.fix_snippet?.code ||
+                finding.recommendation ||
+                finding.remediation ||
+                "Maintain hardened baseline"}
+            </span>
+          </div>
+        </div>
+      )}
+
       {presets.length > 0 && activePreset && (
         <div className="remediation-box">
           <div className="remediation-toolbar">
@@ -268,6 +328,8 @@ function FindingCard({ finding, highlighted }) {
 }
 
 export default function App() {
+  const isMac = useIsMac();
+  const [mountNowMs] = useState(() => Date.now());
   const [domain, setDomain] = useState(getInitialSharedDomain);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -301,18 +363,66 @@ export default function App() {
   const abortRef = useRef(null);
   const exportMenuRef = useRef(null);
 
-  // Silent Render backend wake-up ping
+  // Cold-start aware /health polling: retries every 3s for up to 45s
   useEffect(() => {
     let active = true;
-    fetch(`${API_URL}/health`)
-      .then((res) => {
-        if (active && res.ok) setEngineStatus("online");
-      })
-      .catch(() => {
-        if (active) setEngineStatus("offline");
-      });
+    let timerId = null;
+    const deadlineMs = Date.now() + 45_000;
+
+    const pollHealth = async () => {
+      try {
+        const res = await fetch(`${API_URL}/health`);
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          if (!active) return;
+          setEngineStatus("online");
+
+          const q = data?.quota;
+          if (q && typeof q.remaining === "number") {
+            const resetSec = q.reset_at
+              ? Math.floor(Date.parse(q.reset_at) / 1000)
+              : null;
+            const nextQuota = {
+              limit: Number(q.limit) || DAILY_LIMIT,
+              remaining: Math.max(0, Number(q.remaining)),
+              resetAt: Number.isNaN(resetSec) ? null : resetSec,
+            };
+            setQuota(nextQuota);
+            saveQuota(nextQuota);
+          } else {
+            const hdrRem = res.headers.get("X-RateLimit-Remaining");
+            if (hdrRem !== null) {
+              const hdrLimit = res.headers.get("X-RateLimit-Limit");
+              const hdrReset = res.headers.get("X-RateLimit-Reset");
+              const nextQuota = {
+                limit: hdrLimit ? Number(hdrLimit) : DAILY_LIMIT,
+                remaining: Math.max(0, Number(hdrRem)),
+                resetAt: hdrReset ? Number(hdrReset) : null,
+              };
+              setQuota(nextQuota);
+              saveQuota(nextQuota);
+            }
+          }
+          return;
+        }
+      } catch {
+        // retry while within cold-start window
+      }
+
+      if (!active) return;
+      if (Date.now() < deadlineMs) {
+        setEngineStatus("waking");
+        timerId = setTimeout(pollHealth, 3000);
+      } else {
+        setEngineStatus("offline");
+      }
+    };
+
+    pollHealth();
+
     return () => {
       active = false;
+      if (timerId) clearTimeout(timerId);
     };
   }, []);
 
@@ -733,9 +843,9 @@ export default function App() {
               type="button"
               className="nav-action-pill"
               onClick={() => setPaletteOpen(true)}
-              title="Open Command Palette (Ctrl+K / Cmd+K)"
+              title={`Open Command Palette (${isMac ? "⌘ K" : "Ctrl K"})`}
             >
-              <span className="kbd-hint">⌘K</span>
+              <span className="kbd-hint">{isMac ? "⌘ K" : "Ctrl K"}</span>
               <span className="hide-sm">Search</span>
             </button>
 
@@ -755,18 +865,26 @@ export default function App() {
                 {engineStatus === "online"
                   ? "Engine Online"
                   : engineStatus === "offline"
-                    ? "Engine Unreachable"
+                    ? "Engine Offline"
                     : "Waking Engine..."}
               </span>
             </div>
 
             <div
-              className={`quota-indicator ${quota.remaining === 0 ? "is-empty" : ""}`}
+              className={`quota-indicator ${
+                quota.remaining === null
+                  ? "is-unknown"
+                  : quota.remaining === 0
+                    ? "is-empty"
+                    : ""
+              }`}
               title={formatResetCountdown(quota.resetAt)}
             >
               <span className="quota-label">Quota</span>
               <strong className="quota-val">
-                {quota.remaining}/{quota.limit} Left
+                {quota.remaining === null
+                  ? `—/${quota.limit}`
+                  : `${quota.remaining}/${quota.limit} Left`}
               </strong>
             </div>
           </div>
@@ -891,16 +1009,16 @@ export default function App() {
               )}
             </div>
 
-            {/* Recent Scan History Grid */}
+            {/* Recent Local Audits */}
             {history.length > 0 && (
-              <div className="history-section">
+              <div className="landing-lower-block">
                 <div className="history-head">
-                  <span>Recent Assessments</span>
+                  <span>Recent Local Audits</span>
                   <span className="history-hint">
-                    Click to reopen · Instant cached restore
+                    Click any saved report to inspect immediately
                   </span>
                 </div>
-                <div className="history-grid">
+                <div className="recent-audits-row">
                   {history.slice(0, 6).map((item) => {
                     const g = getLetterGrade(item.score);
                     const tone = getGradeTone(g);
@@ -908,26 +1026,24 @@ export default function App() {
                       <button
                         type="button"
                         key={item.domain}
-                        className="history-card"
+                        className="recent-audit-card"
                         onClick={() => {
                           setScanResult(item);
                           setDomain(item.domain);
                           setActiveTab("findings");
                         }}
                       >
-                        <div className="history-card-top">
+                        <div className="recent-audit-top">
                           <span className="history-domain">{item.domain}</span>
-                          <span className={`grade-chip tone-${tone}`}>
-                            {g} · {item.score}
-                          </span>
+                          <span className={`grade-chip tone-${tone}`}>{g}</span>
                         </div>
-                        <div className="history-card-meta">
+                        <div className="recent-audit-bottom">
+                          <span className="mono">{item.score}/100</span>
                           <span>
-                            {item.summary?.critical || 0} crit ·{" "}
-                            {item.summary?.warnings || 0} warn
-                          </span>
-                          <span>
-                            {item.meta?.tls_version || "TLS"}
+                            {formatRelativeTime(
+                              item.meta?.scanned_at,
+                              mountNowMs
+                            )}
                           </span>
                         </div>
                       </button>
@@ -936,6 +1052,27 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            {/* Diagnostic Engine Coverage (4-Card Grid) */}
+            <div className="landing-lower-block">
+              <div className="history-head">
+                <span>Diagnostic Engine Coverage</span>
+                <span className="history-hint">
+                  Passive, SSRF-pinned & zero-credential probes
+                </span>
+              </div>
+              <div className="coverage-grid">
+                {ENGINE_CAPABILITIES.map((cap) => (
+                  <div className="coverage-card" key={cap.id}>
+                    <div className="coverage-head">
+                      <span className="coverage-num mono">{cap.id}</span>
+                      <h3 className="coverage-title">{cap.title}</h3>
+                    </div>
+                    <p className="coverage-desc">{cap.desc}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
           </section>
         )}
 
@@ -954,6 +1091,15 @@ export default function App() {
                     {formatDuration(meta.duration_ms)}
                   </span>
                   {meta.cached && <span className="cached-pill">CACHED</span>}
+                  {meta.waf_challenge_detected && (
+                    <span
+                      className="waf-pill"
+                      title="Edge WAF bot challenge intercepted the automated probe; application header checks reflect edge response."
+                    >
+                      WAF DETECTED
+                      {meta.waf_provider ? ` · ${meta.waf_provider}` : ""}
+                    </span>
+                  )}
                   {scanResult.verification?.signature_b64 && (
                     <button
                       type="button"
@@ -1611,7 +1757,14 @@ export default function App() {
           setActiveTab("findings");
         }}
         onNewScan={handleNewScan}
-        onOpenCompare={() => setActiveTab("compare")}
+        onOpenCompare={() => {
+          if (!scanResult && history.length > 0) {
+            setScanResult(history[0]);
+            setDomain(history[0].domain);
+          }
+          setActiveTab("compare");
+        }}
+        onOpenVerify={() => setVerifyOpen(true)}
         onFilterSeverity={(sev) => {
           setActiveTab("findings");
           setSeverityFilter(sev);

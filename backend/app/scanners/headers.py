@@ -106,6 +106,63 @@ def _parse_cookies(set_cookies: list[str]) -> list[dict]:
     return parsed
 
 
+def detect_waf_challenge(
+    status_code: int | None,
+    headers: httpx.Headers | dict,
+    body_text: str = "",
+) -> dict:
+    """
+    Detect edge WAF / bot-challenge interstitial pages (Cloudflare, Akamai, AWS WAF)
+    that intercept automated HTTP probes with 403/503 challenge responses.
+    """
+    h_low = {str(k).lower(): str(v) for k, v in headers.items()}
+    server = h_low.get("server", "").lower()
+    body_low = (body_text or "").lower()
+
+    provider: str | None = None
+    signal: str | None = None
+
+    if h_low.get("cf-mitigated"):
+        provider = "Cloudflare"
+        signal = f"cf-mitigated: {h_low['cf-mitigated']}"
+    elif status_code in (403, 503) and (
+        "cloudflare" in server or "cf-ray" in h_low
+    ) and (
+        "just a moment" in body_low
+        or "enable javascript and cookies to continue" in body_low
+        or "cf_chl_opt" in body_low
+        or "challenge-platform" in body_low
+    ):
+        provider = "Cloudflare"
+        signal = "Cloudflare challenge interstitial ('Just a moment...')"
+    elif h_low.get("x-amzn-waf-action") or any(
+        k.startswith("x-amzn-waf-") for k in h_low
+    ):
+        provider = "AWS WAF"
+        action = h_low.get("x-amzn-waf-action", "challenge")
+        signal = f"x-amzn-waf-action: {action}"
+    elif status_code in (403, 503, 202, 405) and (
+        "awswaf" in body_low
+        or ("x-amzn-errortype" in h_low and "captcha" in body_low)
+    ):
+        provider = "AWS WAF"
+        signal = "AWS WAF captcha/challenge body"
+    elif status_code in (403, 503) and (
+        "reference #" in body_low
+        or "errors.edgesuite.net" in body_low
+        or ("akamai" in server and "access denied" in body_low)
+    ):
+        provider = "Akamai"
+        signal = "Akamai Edge Reference # block page"
+
+    return {
+        "waf_challenge_detected": provider is not None,
+        "waf_provider": provider,
+        "waf_status_code": status_code if provider is not None else None,
+        "waf_signal": signal,
+    }
+
+
 def _detect_cdn_waf(headers: httpx.Headers) -> list[str]:
     providers: list[str] = []
     server = headers.get("server", "").lower()
@@ -144,6 +201,13 @@ async def check_headers(
         "disclosure": {},
         "cdn_waf": [],
         "cors": {},
+        "waf_challenge_detected": False,
+        "waf_challenge": {
+            "waf_challenge_detected": False,
+            "waf_provider": None,
+            "waf_status_code": None,
+            "waf_signal": None,
+        },
         "error": None,
     }
 
@@ -204,7 +268,17 @@ async def check_headers(
             if val is not None:
                 disclosure[h_name] = val
         result["disclosure"] = disclosure
-        result["cdn_waf"] = _detect_cdn_waf(https_response.headers)
+        cdn_list = _detect_cdn_waf(https_response.headers)
+        waf_info = detect_waf_challenge(
+            https_response.status_code,
+            https_response.headers,
+            https_response.body_text,
+        )
+        if waf_info["waf_provider"] and waf_info["waf_provider"] not in cdn_list:
+            cdn_list.append(waf_info["waf_provider"])
+        result["cdn_waf"] = cdn_list
+        result["waf_challenge"] = waf_info
+        result["waf_challenge_detected"] = waf_info["waf_challenge_detected"]
 
     except SSRFBlockedError as exc:
         result["error"] = str(exc)

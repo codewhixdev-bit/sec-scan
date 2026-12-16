@@ -1,5 +1,6 @@
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
@@ -16,6 +17,10 @@ class RateLimitStatus:
     limit: int
     remaining: int
     reset_epoch: int
+
+    @property
+    def reset_at_iso(self) -> str:
+        return datetime.fromtimestamp(self.reset_epoch, tz=timezone.utc).isoformat()
 
     def to_headers(self) -> dict[str, str]:
         return {

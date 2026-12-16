@@ -47,6 +47,10 @@ def interpret_caa(result: dict) -> dict:
     evidence = {
         "present": result.get("present"),
         "issuers": result.get("issuers", []),
+        "issue": result.get("issue", []),
+        "issuewild": result.get("issuewild", []),
+        "iodef": result.get("iodef", []),
+        "has_iodef": bool(result.get("has_iodef") or result.get("iodef")),
         "records": result.get("records", []),
         "error": result.get("error"),
     }
@@ -60,22 +64,38 @@ def interpret_caa(result: dict) -> dict:
             "summary": "SEC//SCAN could not check Certificate Authority Authorization records.",
             "why_it_matters": "CAA restricts which Certificate Authorities can issue certificates for your domain.",
             "recommendation": "Verify CAA records in your DNS zone.",
+            "current_value": "LOOKUP ERROR",
+            "recommended_value": '0 issue "letsencrypt.org"; 0 iodef "mailto:security@yourdomain.com"',
             "evidence": evidence,
         }
 
     if result.get("present"):
         issuers = result.get("issuers", [])
+        iodef = result.get("iodef", [])
+        iodef_note = (
+            f" Incident reporting (iodef): {', '.join(iodef)}."
+            if iodef
+            else " No CAA iodef incident contact tag was found."
+        )
         return {
             "id": "caa",
             "category": "dns_security",
             "title": "CAA records are configured",
             "severity": "info",
+            "status": "SECURE" if iodef else "INFO",
             "summary": (
                 "CAA restricts certificate issuance"
                 + (f" to: {', '.join(issuers)}." if issuers else ".")
+                + iodef_note
             ),
-            "why_it_matters": "Prevents unauthorized Certificate Authorities from issuing certs for your domain.",
-            "recommendation": "Keep CAA records aligned with the CAs your infrastructure uses.",
+            "why_it_matters": "Prevents unauthorized Certificate Authorities from issuing certs and routes policy violations via iodef.",
+            "recommendation": (
+                "Keep CAA records and iodef incident contacts aligned with the CAs your infrastructure uses."
+                if iodef
+                else 'Add a CAA iodef record (e.g., 0 iodef "mailto:security@yourdomain.com") to receive unauthorized-issuance reports.'
+            ),
+            "current_value": "; ".join(result.get("records", [])) or "PRESENT",
+            "recommended_value": '0 issue "letsencrypt.org"; 0 issuewild "letsencrypt.org"; 0 iodef "mailto:security@yourdomain.com"',
             "evidence": evidence,
         }
 
@@ -86,13 +106,96 @@ def interpret_caa(result: dict) -> dict:
         "severity": "warning",
         "summary": "No Certificate Authority Authorization (CAA) DNS records found.",
         "why_it_matters": "Any publicly trusted CA can issue a TLS certificate for your domain without CAA.",
-        "recommendation": "Publish CAA records authorizing only your preferred CAs.",
+        "recommendation": "Publish CAA records authorizing only your preferred CAs and an iodef incident contact.",
+        "current_value": "MISSING",
+        "recommended_value": '0 issue "letsencrypt.org"; 0 iodef "mailto:security@yourdomain.com"',
         "fix_snippet": {
             "language": "dns",
             "label": "DNS CAA RECORD",
             "code": 'CAA @ 0 issue "letsencrypt.org"\nCAA @ 0 iodef "mailto:security@yourdomain.com"',
         },
         "evidence": evidence,
+    }
+
+
+def interpret_ns_redundancy(result: dict) -> dict:
+    """Convert nameserver redundancy and subnet diversity results into a finding."""
+    nameservers = result.get("nameservers", [])
+    ns_count = int(result.get("ns_count", len(nameservers)))
+    subnets = result.get("subnets_24", [])
+    providers = result.get("providers", [])
+    single_subnet = bool(result.get("single_subnet_warning"))
+
+    if ns_count == 0:
+        return {
+            "id": "ns_redundancy",
+            "category": "dns_security",
+            "title": "No authoritative nameservers resolved",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": "SEC//SCAN could not resolve authoritative NS records for this domain or its apex.",
+            "why_it_matters": "Resolving NS delegation helps confirm resilient multi-server DNS availability.",
+            "recommendation": "Verify authoritative NS delegation with your domain registrar.",
+            "remediation": "Verify authoritative NS delegation with your domain registrar.",
+            "current_value": "MISSING",
+            "recommended_value": ">= 2 authoritative nameservers across distinct /24 subnets",
+            "evidence": result,
+            "raw_telemetry": result,
+        }
+
+    if ns_count == 1:
+        return {
+            "id": "ns_redundancy",
+            "category": "dns_security",
+            "title": "Single nameserver detected (lacks DNS redundancy)",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": f"Only 1 authoritative nameserver ({nameservers[0]}) was returned.",
+            "why_it_matters": "A single nameserver creates a single point of failure that can take your entire domain and email offline.",
+            "recommendation": "Configure at least 2 (ideally 2-4) redundant nameservers across distinct /24 subnets or providers.",
+            "remediation": "Configure at least 2 (ideally 2-4) redundant nameservers across distinct /24 subnets or providers.",
+            "current_value": nameservers[0],
+            "recommended_value": ">= 2 distinct nameservers across separate /24 subnets",
+            "evidence": result,
+            "raw_telemetry": result,
+        }
+
+    if single_subnet:
+        return {
+            "id": "ns_redundancy",
+            "category": "dns_security",
+            "title": f"Multiple nameservers share a single /24 subnet ({subnets[0]})",
+            "severity": "warning",
+            "status": "WARNING",
+            "summary": f"All {ns_count} nameservers ({', '.join(nameservers)}) resolve within {subnets[0]}.",
+            "why_it_matters": "Hosting all nameservers in one /24 prefix leaves DNS resolution vulnerable to a single network outage.",
+            "recommendation": "Distribute authoritative nameservers across separate /24 prefixes or Anycast DNS providers.",
+            "remediation": "Distribute authoritative nameservers across separate /24 prefixes or Anycast DNS providers.",
+            "current_value": f"{', '.join(nameservers)} ({subnets[0]})",
+            "recommended_value": ">= 2 distinct nameservers across >= 2 separate /24 subnets",
+            "evidence": result,
+            "raw_telemetry": result,
+        }
+
+    diversity_note = (
+        f"across {len(subnets)} /24 subnet(s)"
+        if subnets
+        else f"({len(providers)} provider zone(s))"
+    )
+    return {
+        "id": "ns_redundancy",
+        "category": "dns_security",
+        "title": f"DNS nameserver redundancy verified ({ns_count} NS)",
+        "severity": "info",
+        "status": "SECURE",
+        "summary": f"Domain delegates to {ns_count} nameservers ({', '.join(nameservers[:4])}) {diversity_note}.",
+        "why_it_matters": "Multiple geographically or topologically separated nameservers keep DNS resolution resilient.",
+        "recommendation": "Keep at least two redundant nameservers synchronized across distinct network prefixes.",
+        "remediation": "Keep at least two redundant nameservers synchronized across distinct network prefixes.",
+        "current_value": ", ".join(nameservers),
+        "recommended_value": ">= 2 distinct nameservers across diverse /24 subnets",
+        "evidence": result,
+        "raw_telemetry": result,
     }
 
 

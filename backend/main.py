@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import re
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +20,7 @@ from app.core.security import (
     get_client_ip,
     validate_domain_syntax,
 )
-from app.core.signing import AuditSigner
+from app.core.signing import AuditSigner, ProofRegistry
 from app.core.store import InMemoryTTLStore, KeyValueStore, UpstashRedisStore
 from app.core.turnstile import verify_turnstile_token
 from app.services.scan_service import SCAN_PIPELINE_STEPS, run_scan
@@ -30,6 +31,28 @@ EXPOSED_RATE_HEADERS = [
     "X-RateLimit-Reset",
     "Retry-After",
 ]
+
+DEV_ORIGIN_REGEX = (
+    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+    r"|^https://sec-scan[a-z0-9-]*\.vercel\.app$"
+)
+_DEV_ORIGIN_PATTERN = re.compile(DEV_ORIGIN_REGEX)
+
+
+def _cors_headers_for_request(request: Request, settings: Settings) -> dict[str, str]:
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return {}
+    allowed = origin in settings.allowed_origins or (
+        not settings.is_production and bool(_DEV_ORIGIN_PATTERN.match(origin))
+    )
+    if not allowed:
+        return {}
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Expose-Headers": ", ".join(EXPOSED_RATE_HEADERS),
+        "Vary": "Origin",
+    }
 
 
 def _build_store(settings: Settings) -> KeyValueStore:
@@ -57,7 +80,7 @@ def create_app(
     fastapi_app = FastAPI(
         title="SEC//SCAN API",
         description="Passive domain security diagnostic API",
-        version="4.0.0",
+        version="4.1.0",
         docs_url=None if active_settings.is_production else "/docs",
         redoc_url=None if active_settings.is_production else "/redoc",
         openapi_url=None if active_settings.is_production else "/openapi.json",
@@ -76,10 +99,7 @@ def create_app(
         fastapi_app.add_middleware(
             CORSMiddleware,
             allow_origins=active_settings.allowed_origins,
-            allow_origin_regex=(
-                r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
-                r"|^https://sec-scan[a-z0-9-]*\.vercel\.app$"
-            ),
+            allow_origin_regex=DEV_ORIGIN_REGEX,
             allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],
@@ -93,6 +113,48 @@ def create_app(
     fastapi_app.state.rate_limiter = DualWindowRateLimiter(active_store)
     fastapi_app.state.dedup = InFlightDeduplicator(active_store)
     fastapi_app.state.signer = AuditSigner(active_settings.audit_signing_private_key)
+    fastapi_app.state.proof_registry = ProofRegistry(active_store)
+
+    async def _error_headers(
+        request: Request, extra: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        try:
+            rl_status = await fastapi_app.state.rate_limiter.get_daily_status(
+                get_client_ip(request)
+            )
+            headers.update(rl_status.to_headers())
+        except Exception:
+            pass
+        if extra:
+            headers.update(extra)
+        headers.update(_cors_headers_for_request(request, active_settings))
+        return headers
+
+    @fastapi_app.exception_handler(HTTPException)
+    async def cors_http_exception_handler(request: Request, exc: HTTPException):
+        headers = await _error_headers(
+            request, dict(exc.headers) if exc.headers else None
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=headers,
+        )
+
+    @fastapi_app.exception_handler(Exception)
+    async def cors_unhandled_exception_handler(request: Request, exc: Exception):
+        headers = await _error_headers(request)
+        detail = (
+            "Internal server error"
+            if active_settings.is_production
+            else f"Internal server error: {exc}"
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": detail},
+            headers=headers,
+        )
 
     class ScanRequest(BaseModel):
         domain: str
@@ -129,19 +191,41 @@ def create_app(
         cache: ScanCache = fastapi_app.state.scan_cache
         history_store: ScanHistoryStore = fastapi_app.state.history_store
         signer: AuditSigner = fastapi_app.state.signer
+        proof_registry: ProofRegistry = fastapi_app.state.proof_registry
         res = await run_scan(domain, on_progress=on_progress)
         res["drift"] = await history_store.record_and_compute_drift(domain, res)
         res["verification"] = signer.sign_report(res)
+        await proof_registry.register(
+            domain,
+            res.get("score", 0),
+            get_letter_grade(res.get("score", 0)),
+            res["verification"],
+        )
         await cache.set(domain, res)
         return res
 
     @fastapi_app.get("/")
     def home():
-        return {"message": "SEC//SCAN API is running", "version": "4.0.0"}
+        return {"message": "SEC//SCAN API is running", "version": "4.1.0"}
 
     @fastapi_app.get("/health")
-    def health():
-        return {"status": "online", "version": "4.0.0"}
+    async def health(request: Request):
+        limiter: DualWindowRateLimiter = fastapi_app.state.rate_limiter
+        client_ip = get_client_ip(request)
+        rl_status = await limiter.get_daily_status(client_ip)
+        return JSONResponse(
+            content={
+                "status": "online",
+                "version": "4.1.0",
+                "quota": {
+                    "limit": rl_status.limit,
+                    "remaining": rl_status.remaining,
+                    "reset_at": rl_status.reset_at_iso,
+                },
+                "signing_algorithm": "Ed25519",
+            },
+            headers=rl_status.to_headers(),
+        )
 
     @fastapi_app.get("/.well-known/sec-scan-signing-key.pem")
     def get_signing_public_key():
@@ -155,7 +239,27 @@ def create_app(
     @fastapi_app.post("/api/verify")
     async def verify_signed_report(payload: dict):
         signer: AuditSigner = fastapi_app.state.signer
-        return signer.verify_report(payload)
+        proof_registry: ProofRegistry = fastapi_app.state.proof_registry
+        res = signer.verify_report(payload)
+        verification = payload.get("verification") if isinstance(payload.get("verification"), dict) else {}
+        claimed_sha = str(verification.get("payload_sha256", ""))
+        hash_matches_claim = bool(res["sha256"]) and res["sha256"] == claimed_sha
+
+        reg_entry = await proof_registry.lookup(res["sha256"]) if hash_matches_claim else None
+        registered = reg_entry is not None
+        raw_score = (reg_entry or {}).get("score", payload.get("score", 0))
+        score_int = int(round(raw_score)) if isinstance(raw_score, (int, float)) else 0
+        grade = (reg_entry or {}).get("grade") or get_letter_grade(score_int)
+
+        return {
+            "valid": bool(res["valid"]),
+            "registered": registered,
+            "domain": (reg_entry or {}).get("domain") or res.get("domain") or "",
+            "score": score_int,
+            "grade": grade,
+            "issued_at": (reg_entry or {}).get("issued_at") or res.get("issued_at") or "",
+            "sha256": res.get("sha256", ""),
+        }
 
     @fastapi_app.post("/api/scans")
     async def create_scan(request_body: ScanRequest, request: Request):

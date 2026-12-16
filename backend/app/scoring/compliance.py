@@ -37,6 +37,7 @@ FINDING_COMPLIANCE_MAP: dict[str, list[str]] = {
     "email_transport": ["OWASP-A02", "SOC2-CC6.1"],
     "dnssec": ["OWASP-A02", "SOC2-CC6.1"],
     "caa": ["OWASP-A05", "PCI-DSS-4.2"],
+    "ns_redundancy": ["SOC2-CC6.6", "SOC2-CC7.1"],
     "subdomain_takeover": ["OWASP-A05", "SOC2-CC6.6", "SOC2-CC7.1"],
     "ct_logs": ["SOC2-CC6.6", "SOC2-CC7.1"],
     "asn_intel": ["SOC2-CC6.6"],

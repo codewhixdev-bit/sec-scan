@@ -553,4 +553,106 @@ def interpret_headers(result: dict) -> list[dict]:
             "raw_telemetry": cors_telemetry,
         })
 
+    # Attach current_value / recommended_value diffs and WAF challenge annotations
+    waf_info = result.get("waf_challenge") or {}
+    waf_detected = bool(
+        result.get("waf_challenge_detected") or waf_info.get("waf_challenge_detected")
+    )
+    waf_provider = waf_info.get("waf_provider") or "Edge WAF"
+    waf_status = waf_info.get("waf_status_code") or result.get("status_code")
+
+    header_diffs = {
+        "hsts": (
+            hsts.get("value") or "MISSING",
+            "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+        ),
+        "csp": (
+            csp.get("value") or "MISSING",
+            "Content-Security-Policy: default-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'",
+        ),
+        "x_content_type_options": (
+            xcto.get("value") or "MISSING",
+            "X-Content-Type-Options: nosniff",
+        ),
+        "clickjacking": (
+            xfo.get("value")
+            or ("CSP frame-ancestors" if has_frame_ancestors else "MISSING"),
+            "X-Frame-Options: SAMEORIGIN; Content-Security-Policy: frame-ancestors 'self'",
+        ),
+        "referrer_policy": (
+            ref.get("value") or "MISSING",
+            "Referrer-Policy: strict-origin-when-cross-origin",
+        ),
+        "permissions_policy": (
+            perm.get("value") or "MISSING",
+            "Permissions-Policy: camera=(), microphone=(), geolocation=()",
+        ),
+        "cross_origin": (
+            "; ".join(
+                f"{k}={v}"
+                for k, v in [
+                    ("COOP", coop.get("value")),
+                    ("CORP", corp.get("value")),
+                    ("COEP", coep.get("value")),
+                ]
+                if v
+            )
+            or "MISSING",
+            "Cross-Origin-Opener-Policy: same-origin; Cross-Origin-Resource-Policy: same-origin",
+        ),
+        "cookies": (
+            (
+                f"{len(cookies)} cookie(s) set"
+                if cookies
+                else "NONE SET"
+            ),
+            "Set-Cookie: session=...; Path=/; Secure; HttpOnly; SameSite=Lax",
+        ),
+        "info_disclosure": (
+            ", ".join(f"{k}: {v}" for k, v in disclosure.items()) or "NONE DISCLOSED",
+            "Strip X-Powered-By and versioned Server banners",
+        ),
+        "cors_audit": (
+            (
+                f"ACAO: {acao or 'NONE'}; ACAC: {acac or 'NONE'}"
+                if (acao or acac)
+                else "MISSING"
+            ),
+            "Access-Control-Allow-Origin: https://your-trusted-app.com; Vary: Origin",
+        ),
+    }
+
+    waf_affected_ids = {
+        "hsts",
+        "csp",
+        "x_content_type_options",
+        "clickjacking",
+        "referrer_policy",
+        "permissions_policy",
+        "cross_origin",
+        "cors_audit",
+    }
+
+    for finding in findings:
+        fid = finding.get("id")
+        if fid in header_diffs:
+            curr, rec = header_diffs[fid]
+            finding["current_value"] = curr
+            finding["recommended_value"] = rec
+        if waf_detected and fid in waf_affected_ids:
+            for key in ("evidence", "raw_telemetry"):
+                if isinstance(finding.get(key), dict):
+                    finding[key]["waf_challenge_detected"] = True
+                    finding[key]["waf_provider"] = waf_provider
+            if finding.get("severity") != "info":
+                finding["summary"] = (
+                    f"{finding['summary']} [WAF Interception: {waf_provider} returned an automated "
+                    f"bot-challenge page (HTTP {waf_status}); missing header may reflect edge WAF policy "
+                    "rather than origin configuration.]"
+                )
+                finding["recommendation"] = (
+                    f"Verify origin response behind {waf_provider} WAF challenge: "
+                    f"{finding['recommendation']}"
+                )
+
     return findings

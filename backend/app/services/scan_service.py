@@ -19,6 +19,7 @@ from app.findings.dns_security import (
     interpret_caa,
     interpret_ct_logs,
     interpret_dnssec,
+    interpret_ns_redundancy,
     interpret_subdomain_takeover,
 )
 from app.findings.exposure import interpret_exposure
@@ -37,6 +38,7 @@ from app.scanners.dns import (
 from app.scanners.dns_security import (
     check_caa,
     check_dnssec,
+    check_ns_redundancy,
     check_subdomain_takeover,
 )
 from app.scanners.domain_intel import check_asn_info, check_ct_logs, check_domain_intel
@@ -172,23 +174,40 @@ async def run_scan(
             return mx_res, spf_res, dmarc_res, dkim_res, et_res
 
         async def _run_dns_sec():
-            dnssec_res, caa_res, takeover_res, ct_res, asn_res, intel_res = await asyncio.gather(
+            (
+                dnssec_res,
+                caa_res,
+                ns_res,
+                takeover_res,
+                ct_res,
+                asn_res,
+                intel_res,
+            ) = await asyncio.gather(
                 check_dnssec(domain),
                 check_caa(domain),
+                check_ns_redundancy(domain),
                 check_subdomain_takeover(domain, client=client),
                 check_ct_logs(domain, client=client),
                 check_asn_info(resolution),
                 check_domain_intel(domain, resolution=resolution, client=client),
             )
             await _emit(on_progress, "dns_sec", "completed")
-            return dnssec_res, caa_res, takeover_res, ct_res, asn_res, intel_res
+            return dnssec_res, caa_res, ns_res, takeover_res, ct_res, asn_res, intel_res
 
         (
             headers_result,
             (content_result, js_secrets_result, supply_chain_result),
             exposure_result,
             (mx_result, spf_result, dmarc_result, dkim_result, email_transport_result),
-            (dnssec_result, caa_result, takeover_result, ct_result, asn_result, intel_result),
+            (
+                dnssec_result,
+                caa_result,
+                ns_redundancy_result,
+                takeover_result,
+                ct_result,
+                asn_result,
+                intel_result,
+            ),
         ) = await asyncio.gather(
             _run_headers(),
             _run_content(),
@@ -215,6 +234,7 @@ async def run_scan(
     email_transport_finding = interpret_email_transport(email_transport_result)
     dnssec_finding = interpret_dnssec(dnssec_result)
     caa_finding = interpret_caa(caa_result)
+    ns_redundancy_finding = interpret_ns_redundancy(ns_redundancy_result)
     takeover_finding = interpret_subdomain_takeover(takeover_result)
     ct_finding = interpret_ct_logs(ct_result)
     asn_finding = interpret_asn_info(asn_result)
@@ -249,6 +269,10 @@ async def run_scan(
         },
         "dnssec": {"result": dnssec_result, "finding": dnssec_finding},
         "caa": {"result": caa_result, "finding": caa_finding},
+        "ns_redundancy": {
+            "result": ns_redundancy_result,
+            "finding": ns_redundancy_finding,
+        },
         "subdomain_takeover": {
             "result": takeover_result,
             "finding": takeover_finding,
@@ -279,8 +303,17 @@ async def run_scan(
             "cached": False,
             "ipv4": resolution.ipv4,
             "ipv6": resolution.ipv6,
-            "nameservers": intel_result.get("nameservers", []),
+            "nameservers": intel_result.get("nameservers")
+            or ns_redundancy_result.get("nameservers", []),
             "cdn_waf": headers_result.get("cdn_waf", []),
+            "waf_challenge_detected": bool(
+                headers_result.get("waf_challenge_detected")
+                or https_result.get("waf_challenge_detected")
+            ),
+            "waf_provider": (headers_result.get("waf_challenge") or {}).get(
+                "waf_provider"
+            )
+            or https_result.get("waf_provider"),
             "tls_version": tls_result.get("tls_version"),
             "pqc_ready": bool(tls_result.get("pqc_ready")),
             "pqc_group": tls_result.get("pqc_group"),

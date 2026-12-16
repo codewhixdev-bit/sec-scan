@@ -3,6 +3,7 @@ import re
 import httpx
 
 from app.core.security import SSRFBlockedError
+from app.scanners.headers import detect_waf_challenge
 from app.scanners.http_client import SafeHttpResponse, safe_fetch, trace_http_redirect
 
 
@@ -45,6 +46,9 @@ async def check_https(
         "alt_svc": None,
         "http3_supported": False,
         "h3_endpoints": [],
+        "waf_challenge_detected": False,
+        "waf_provider": None,
+        "waf_signal": None,
         "error": None,
     }
 
@@ -62,6 +66,14 @@ async def check_https(
             result["alt_svc"] = alt_info["raw"]
             result["http3_supported"] = alt_info["http3_supported"]
             result["h3_endpoints"] = alt_info["h3_endpoints"]
+            waf_info = detect_waf_challenge(
+                https_response.status_code,
+                https_response.headers,
+                https_response.body_text,
+            )
+            result["waf_challenge_detected"] = waf_info["waf_challenge_detected"]
+            result["waf_provider"] = waf_info["waf_provider"]
+            result["waf_signal"] = waf_info["waf_signal"]
         else:
             try:
                 resp = await safe_fetch(f"https://{domain}", client)
@@ -73,6 +85,14 @@ async def check_https(
                 result["alt_svc"] = alt_info["raw"]
                 result["http3_supported"] = alt_info["http3_supported"]
                 result["h3_endpoints"] = alt_info["h3_endpoints"]
+                waf_info = detect_waf_challenge(
+                    resp.status_code,
+                    resp.headers,
+                    resp.body_text,
+                )
+                result["waf_challenge_detected"] = waf_info["waf_challenge_detected"]
+                result["waf_provider"] = waf_info["waf_provider"]
+                result["waf_signal"] = waf_info["waf_signal"]
             except (httpx.RequestError, SSRFBlockedError, ValueError) as exc:
                 result["error"] = str(exc)
 
