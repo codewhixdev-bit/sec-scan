@@ -1,7 +1,24 @@
+import re
+
 import httpx
 
 from app.core.security import SSRFBlockedError
 from app.scanners.http_client import SafeHttpResponse, safe_fetch, trace_http_redirect
+
+
+def parse_alt_svc(alt_svc_header: str | None) -> dict:
+    """Parse Alt-Svc header to detect advertised HTTP/3 / QUIC endpoints."""
+    if not alt_svc_header:
+        return {"present": False, "raw": None, "http3_supported": False, "h3_endpoints": []}
+
+    h3_matches = re.findall(r'(h3(?:-\d+)?)\s*=\s*"([^"]+)"', alt_svc_header, re.IGNORECASE)
+    endpoints = [f"{proto}={target}" for proto, target in h3_matches]
+    return {
+        "present": True,
+        "raw": alt_svc_header,
+        "http3_supported": len(endpoints) > 0,
+        "h3_endpoints": endpoints,
+    }
 
 
 async def check_https(
@@ -11,8 +28,7 @@ async def check_https(
     http_trace: dict | None = None,
 ) -> dict:
     """
-    Check HTTPS availability and whether HTTP cleanly redirects to HTTPS.
-    Accepts pre-fetched `https_response` and `http_trace` when run via scan_service.
+    Check HTTPS availability, HTTP->HTTPS redirect chain, and Alt-Svc HTTP/3 support.
     """
     result = {
         "check": "https",
@@ -26,6 +42,9 @@ async def check_https(
         "http_final_url": None,
         "redirect_chain": [],
         "response_time_ms": None,
+        "alt_svc": None,
+        "http3_supported": False,
+        "h3_endpoints": [],
         "error": None,
     }
 
@@ -39,6 +58,10 @@ async def check_https(
             result["https_status_code"] = https_response.status_code
             result["https_final_url"] = https_response.url
             result["response_time_ms"] = https_response.elapsed_ms
+            alt_info = parse_alt_svc(https_response.headers.get("alt-svc"))
+            result["alt_svc"] = alt_info["raw"]
+            result["http3_supported"] = alt_info["http3_supported"]
+            result["h3_endpoints"] = alt_info["h3_endpoints"]
         else:
             try:
                 resp = await safe_fetch(f"https://{domain}", client)
@@ -46,6 +69,10 @@ async def check_https(
                 result["https_status_code"] = resp.status_code
                 result["https_final_url"] = resp.url
                 result["response_time_ms"] = resp.elapsed_ms
+                alt_info = parse_alt_svc(resp.headers.get("alt-svc"))
+                result["alt_svc"] = alt_info["raw"]
+                result["http3_supported"] = alt_info["http3_supported"]
+                result["h3_endpoints"] = alt_info["h3_endpoints"]
             except (httpx.RequestError, SSRFBlockedError, ValueError) as exc:
                 result["error"] = str(exc)
 

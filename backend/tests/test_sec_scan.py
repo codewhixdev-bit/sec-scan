@@ -1,5 +1,8 @@
 import asyncio
+import struct
 import unittest
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +12,7 @@ from fastapi.testclient import TestClient
 from app.core.cache import ScanCache
 from app.core.config import Settings
 from app.core.dedup import InFlightDeduplicator
+from app.core.history import ScanHistoryStore
 from app.core.rate_limit import DualWindowRateLimiter
 from app.core.security import (
     DomainResolution,
@@ -20,35 +24,61 @@ from app.core.security import (
     validate_domain_syntax,
 )
 from app.core.store import InMemoryTTLStore
-from app.findings.content import interpret_content
-from app.findings.dns import interpret_dkim, interpret_dmarc, interpret_spf
+from app.findings.content import interpret_content, interpret_js_secrets
+from app.findings.dns import (
+    evaluate_spoofing_matrix,
+    interpret_dkim,
+    interpret_dmarc,
+    interpret_spf,
+    interpret_spoofing_matrix,
+)
 from app.findings.dns_security import (
+    interpret_asn_info,
     interpret_ct_logs,
     interpret_subdomain_takeover,
 )
 from app.findings.exposure import interpret_exposure
 from app.findings.headers import interpret_headers
-from app.findings.https import interpret_https
+from app.findings.https import interpret_http3, interpret_https
+from app.findings.supply_chain import interpret_supply_chain
 from app.findings.tls import interpret_tls
-from app.scanners.content import check_html_content
+from app.scanners.content import (
+    check_html_content,
+    extract_same_origin_scripts,
+    mask_secret,
+    scan_text_for_secrets,
+)
 from app.scanners.dns import _count_spf_lookups, _parse_dkim_record
 from app.scanners.dns_security import match_cloud_provider, match_takeover_fingerprint
-from app.scanners.domain_intel import check_ct_logs, parse_ct_log_entries
+from app.scanners.domain_intel import (
+    check_ct_logs,
+    parse_ct_log_entries,
+    parse_cymru_asn_txt,
+    parse_cymru_origin_txt,
+    reverse_ipv4,
+)
 from app.scanners.exposure import (
+    _is_api_spec_exposed,
     _is_change_password_present,
     _is_ds_store_exposed,
     _is_env_exposed,
     _is_git_head_exposed,
     _is_valid_security_txt,
     _is_valid_sitemap_xml,
+    parse_security_txt,
 )
 from app.scanners.headers import _parse_cookies, _parse_csp, _parse_hsts
 from app.scanners.http_client import (
     MAX_STREAM_BYTES,
+    PinnedAsyncHTTPTransport,
     SafeHttpResponse,
     _build_pinned_request_args,
     safe_fetch,
 )
+from app.scanners.https import parse_alt_svc
+from app.scanners.supply_chain import compute_supply_chain_trust_score
+from app.scanners.tls import build_pqc_client_hello, parse_server_hello_key_share_group
+from app.scoring.attack_chains import correlate_attack_chains
 from app.scoring.score import calculate_score
 from main import create_app
 
@@ -574,17 +604,17 @@ class TestAPIEndpointsAndHardening(unittest.TestCase):
     def test_cache_hit_does_not_deduct_daily_quota(self, mock_run_scan):
         mock_run_scan.side_effect = lambda d, **kw: _mock_scan_payload(d)
 
-        # 1st scan (miss) -> consumes 1 of 8
+        # 1st scan (miss) -> consumes 1 of 5
         r1 = self.client.post("/api/scans", json={"domain": "example.com"})
         self.assertEqual(r1.status_code, 200)
-        self.assertEqual(r1.headers["X-RateLimit-Limit"], "8")
-        self.assertEqual(r1.headers["X-RateLimit-Remaining"], "7")
+        self.assertEqual(r1.headers["X-RateLimit-Limit"], "5")
+        self.assertEqual(r1.headers["X-RateLimit-Remaining"], "4")
         self.assertFalse(r1.json()["meta"]["cached"])
 
-        # 2nd scan (cache hit) -> must NOT deduct quota (still 7 remaining)
+        # 2nd scan (cache hit) -> must NOT deduct quota (still 4 remaining)
         r2 = self.client.post("/api/scans", json={"domain": "example.com"})
         self.assertEqual(r2.status_code, 200)
-        self.assertEqual(r2.headers["X-RateLimit-Remaining"], "7")
+        self.assertEqual(r2.headers["X-RateLimit-Remaining"], "4")
         self.assertTrue(r2.json()["meta"]["cached"])
         self.assertEqual(mock_run_scan.await_count, 1)
 
@@ -602,18 +632,18 @@ class TestAPIEndpointsAndHardening(unittest.TestCase):
         burst_resp = self.client.post("/api/scans", json={"domain": "d3.com"})
         self.assertEqual(burst_resp.status_code, 429)
         self.assertIn("Retry-After", burst_resp.headers)
-        self.assertEqual(burst_resp.headers["X-RateLimit-Limit"], "8")
+        self.assertEqual(burst_resp.headers["X-RateLimit-Limit"], "5")
 
-        # Now test 8/day quota by clearing burst key between distinct uncached domains
-        for i in range(3, 9):
+        # Now test 5/day quota by clearing burst key between distinct uncached domains
+        for i in range(3, 6):
             asyncio.run(self.store.delete("rate:burst:testclient"))
             resp = self.client.post("/api/scans", json={"domain": f"d{i}.com"})
             self.assertEqual(resp.status_code, 200)
-            self.assertEqual(resp.headers["X-RateLimit-Remaining"], str(8 - i))
+            self.assertEqual(resp.headers["X-RateLimit-Remaining"], str(5 - i))
 
-        # 9th uncached scan within 24h must fail with 429
+        # 6th uncached scan within 24h must fail with 429
         asyncio.run(self.store.delete("rate:burst:testclient"))
-        quota_resp = self.client.post("/api/scans", json={"domain": "d9.com"})
+        quota_resp = self.client.post("/api/scans", json={"domain": "d6.com"})
         self.assertEqual(quota_resp.status_code, 429)
         self.assertEqual(quota_resp.headers["X-RateLimit-Remaining"], "0")
         self.assertIn("Retry-After", quota_resp.headers)
@@ -713,6 +743,383 @@ class TestAPIEndpointsAndHardening(unittest.TestCase):
     def test_invalid_domain_returns_422(self):
         resp = self.client.post("/api/scans", json={"domain": "https://example.com"})
         self.assertEqual(resp.status_code, 422)
+
+    def test_js_secret_detection_masking_and_api_spec_probes(self):
+        fake_stripe = "sk_" + "live_" + "51H9xYzAbCdEfGhIjKlMnOpQrabcd"
+        fake_aws = "AKIA" + "1234567890ABCDEF"
+        fake_google = "AIza" + "SyDummyKeyValue12345678901234567890"
+
+        self.assertEqual(
+            mask_secret(fake_stripe),
+            "sk_live_****abcd",
+        )
+
+        # Public anon JWT should NOT trigger a secret alert; service_role JWT MUST trigger
+        anon_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.sig1234567890"
+        svc_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig999999abcd"
+        js_bundle = (
+            f'const aws = "{fake_aws}";\n'
+            f'const stripe = "{fake_stripe}";\n'
+            f'const google = "{fake_google}";\n'
+            f'const anon = "{anon_jwt}";\n'
+            f'const svc = "{svc_jwt}";\n'
+        )
+        matches = scan_text_for_secrets(js_bundle, "https://example.com/assets/app.js")
+        types = {m["type"] for m in matches}
+        self.assertIn("AWS Access Key", types)
+        self.assertIn("Stripe Live Key", types)
+        self.assertIn("Google API Key", types)
+        self.assertIn("JWT / Service Key", types)
+        self.assertEqual(len(matches), 4)
+        for m in matches:
+            self.assertIn("****", m["masked"])
+            self.assertNotIn(fake_aws, m["masked"])
+            self.assertNotIn("51H9xYzAbCdEf", m["masked"])
+
+        finding = interpret_js_secrets({
+            "scripts_scanned": 1,
+            "script_urls": ["https://example.com/assets/app.js"],
+            "secrets_found": matches,
+        })
+        self.assertEqual(finding["status"], "CRITICAL")
+
+        # Same-origin extraction respects cap of 4
+        extracted = extract_same_origin_scripts(
+            "https://example.com/",
+            [
+                "/a.js",
+                "https://cdn.other.com/ext.js",
+                "https://example.com/b.js",
+                "/c.js",
+                "/d.js",
+                "/e.js",
+            ],
+        )
+        self.assertEqual(len(extracted), 4)
+        self.assertNotIn("https://cdn.other.com/ext.js", extracted)
+
+        # API spec false-positive filter
+        self.assertTrue(_is_api_spec_exposed(200, "application/json", '{"openapi":"3.1.0","paths":{}}'))
+        self.assertFalse(_is_api_spec_exposed(200, "text/html", "<html>SPA</html>"))
+        self.assertFalse(_is_api_spec_exposed(200, "application/json", '{"status":"ok"}'))
+
+        exp_findings = interpret_exposure({
+            "git_exposed": False,
+            "env_exposed": False,
+            "ds_store_exposed": False,
+            "security_txt_present": True,
+            "exposed_api_specs": ["/openapi.json"],
+        })
+        spec_finding = [f for f in exp_findings if f["id"] == "exposed_api_specs"][0]
+        self.assertEqual(spec_finding["status"], "WARNING")
+
+    def test_cymru_asn_parsing(self):
+        self.assertEqual(reverse_ipv4("8.8.8.4"), "4.8.8.8")
+        origin = parse_cymru_origin_txt("15169 | 8.8.8.0/24 | US | arin | 2023-12-28")
+        self.assertEqual(origin["asn"], "15169")
+        self.assertEqual(origin["bgp_prefix"], "8.8.8.0/24")
+        self.assertEqual(origin["country_code"], "US")
+
+        org = parse_cymru_asn_txt("15169 | US | arin | 2000-03-30 | GOOGLE, US")
+        self.assertEqual(org, "GOOGLE, US")
+
+        asn_finding = interpret_asn_info({
+            "available": True,
+            "ip": "8.8.8.8",
+            "asn": "15169",
+            "bgp_prefix": "8.8.8.0/24",
+            "country_code": "US",
+            "org_name": "GOOGLE, US",
+        })
+        self.assertEqual(asn_finding["id"], "asn_intel")
+        self.assertEqual(asn_finding["status"], "INFO")
+
+    def test_email_spoofing_risk_matrix(self):
+        m_prot = evaluate_spoofing_matrix(
+            {"has_mx": True, "records": ["10 mx.example.com."]},
+            {"present": True, "valid": True, "policy": "hardfail"},
+            {"discovered": [{"selector": "google", "public_key_present": True}]},
+            {"present": True, "valid": True, "policy": "reject", "subdomain_policy": "reject"},
+        )
+        self.assertEqual(m_prot["direct_domain_spoofing"], "PROTECTED")
+        self.assertEqual(m_prot["subdomain_spoofing"], "PROTECTED")
+        self.assertEqual(m_prot["parked_domain_risk"], "PROTECTED")
+
+        m_partial = evaluate_spoofing_matrix(
+            {"has_mx": True, "records": ["10 mx.example.com."]},
+            {"present": True, "valid": True, "policy": "softfail"},
+            {"discovered": []},
+            {"present": True, "valid": True, "policy": "quarantine", "subdomain_policy": "none"},
+        )
+        self.assertEqual(m_partial["direct_domain_spoofing"], "PARTIAL")
+        self.assertEqual(m_partial["subdomain_spoofing"], "VULNERABLE")
+
+        # Parked domain missing Null MX and strict SPF/DMARC -> WARNING
+        m_parked = evaluate_spoofing_matrix(
+            {"has_mx": False, "records": []},
+            {"present": False, "valid": False, "policy": None},
+            {"discovered": []},
+            {"present": False, "valid": False, "policy": None},
+        )
+        self.assertEqual(m_parked["direct_domain_spoofing"], "VULNERABLE")
+        self.assertEqual(m_parked["parked_domain_risk"], "WARNING")
+
+        f_matrix = interpret_spoofing_matrix(
+            {"has_mx": False, "records": []},
+            {"present": False, "valid": False, "policy": None},
+            {"discovered": []},
+            {"present": False, "valid": False, "policy": None},
+        )
+        self.assertEqual(f_matrix["id"], "email_spoofing_matrix")
+        self.assertEqual(f_matrix["status"], "WARNING")
+        self.assertIn("spoofing_matrix", f_matrix["raw_telemetry"])
+
+    @patch("main.run_scan", new_callable=AsyncMock)
+    def test_svg_badge_endpoint_cached_fresh_and_rate_limited(self, mock_run_scan):
+        mock_run_scan.return_value = {**_mock_scan_payload("example.com"), "score": 92}
+
+        # 1st badge request (uncached -> runs scan, returns A 92/100 SVG)
+        r1 = self.client.get("/api/badge/example.com.svg")
+        self.assertEqual(r1.status_code, 200)
+        self.assertIn("image/svg+xml", r1.headers["content-type"])
+        self.assertEqual(r1.headers["cache-control"], "public, max-age=3600")
+        self.assertIn("SEC//SCAN", r1.text)
+        self.assertIn("A 92/100", r1.text)
+        root = ET.fromstring(r1.text)
+        self.assertTrue(root.tag.endswith("svg"))
+
+        # 2nd badge request (cached -> does NOT re-run scan)
+        r2 = self.client.get("/api/badge/example.com.svg")
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(mock_run_scan.await_count, 1)
+
+        # Exhaust burst limit (2 requests / 60s) then request uncached badge -> UNSCANNED SVG
+        self.client.get("/api/badge/other1.com.svg")
+        self.client.get("/api/badge/other2.com.svg")
+        r_limited = self.client.get("/api/badge/other3.com.svg")
+        self.assertEqual(r_limited.status_code, 200)
+        self.assertIn("image/svg+xml", r_limited.headers["content-type"])
+        self.assertIn("UNSCANNED", r_limited.text)
+        ET.fromstring(r_limited.text)
+
+    def test_http3_and_security_txt_expiry_validation(self):
+        alt = parse_alt_svc('h3=":443"; ma=86400, h3-29=":443"; ma=86400')
+        self.assertTrue(alt["http3_supported"])
+        f_h3 = interpret_http3(alt)
+        self.assertEqual(f_h3["status"], "SECURE")
+
+        soon = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        expired = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+
+        parsed_soon = parse_security_txt(
+            200,
+            "text/plain",
+            f"Contact: mailto:sec@example.com\nExpires: {soon}\nCanonical: https://example.com/.well-known/security.txt\n",
+        )
+        self.assertTrue(parsed_soon["present"])
+        self.assertTrue(parsed_soon["expiring_soon"])
+        exp_warn = [
+            f
+            for f in interpret_exposure({"security_txt_present": True, "security_txt": parsed_soon})
+            if f["id"] == "security_txt"
+        ][0]
+        self.assertEqual(exp_warn["status"], "WARNING")
+
+        parsed_expired = parse_security_txt(
+            200, "text/plain", f"Contact: mailto:sec@example.com\nExpires: {expired}\n"
+        )
+        self.assertTrue(parsed_expired["expired"])
+
+    def test_compliance_summary_and_history_drift(self):
+        # Verify compliance_summary is computed in calculate_score
+        scored = calculate_score({
+            "https": {"finding": interpret_https({"https_available": True, "http_available": True, "http_redirects_to_https": True, "permanent_redirect": True})},
+            "tls": {"finding": interpret_tls({"valid": False, "error": "expired"})},
+        })
+        self.assertIn("compliance_summary", scored)
+        self.assertIn("owasp", scored["compliance_summary"])
+        self.assertIn("pci_dss", scored["compliance_summary"])
+        self.assertIn("soc2", scored["compliance_summary"])
+        for f in scored["findings"]:
+            self.assertIn("compliance", f)
+
+        # Verify drift calculation & regression tracking
+        store = InMemoryTTLStore()
+        hist = ScanHistoryStore(store)
+        snap1 = {
+            "score": 85,
+            "findings": [
+                {"id": "hsts", "severity": "warning"},
+                {"id": "csp", "severity": "warning"},
+            ],
+            "meta": {"scanned_at": "2026-12-10T00:00:00Z"},
+        }
+        snap2 = {
+            "score": 70,
+            "findings": [
+                {"id": "csp", "severity": "warning"},
+                {"id": "tls", "severity": "critical"},
+            ],
+            "meta": {"scanned_at": "2026-12-11T00:00:00Z"},
+        }
+        d1 = asyncio.run(hist.record_and_compute_drift("example.com", snap1))
+        self.assertIsNone(d1["previous_score"])
+        d2 = asyncio.run(hist.record_and_compute_drift("example.com", snap2))
+        self.assertEqual(d2["previous_score"], 85)
+        self.assertEqual(d2["score_delta"], -15)
+        self.assertEqual(d2["resolved_findings"], ["hsts"])
+        self.assertEqual(d2["new_regressions"], ["tls"])
+        self.assertEqual(len(d2["sparkline"]), 2)
+
+    @patch("main.run_scan", new_callable=AsyncMock)
+    def test_ci_gate_endpoint_pass_fail_and_api_key_bypass(self, mock_run_scan):
+        ci_app = create_app(
+            settings=_dev_settings(
+                env="production",
+                turnstile_secret_key="secret-123",
+                ci_api_keys=["ci-secret-token"],
+            ),
+            store=InMemoryTTLStore(),
+        )
+        ci_client = TestClient(ci_app)
+
+        mock_run_scan.return_value = {
+            **_mock_scan_payload("good.com"),
+            "score": 90,
+            "summary": {"critical": 0, "warnings": 1, "passed": 10, "not_checked": 0},
+        }
+
+        # Pass with CI API key (even with repeated burst requests) -> 200
+        for _ in range(4):
+            ok = ci_client.post(
+                "/api/ci/check",
+                json={"domain": "good.com", "min_score": 80, "fail_on_critical": True, "refresh": True},
+                headers={"X-API-Key": "ci-secret-token"},
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(ok.json()["passed"])
+            self.assertEqual(ok.json()["grade"], "A")
+
+        # Fail when score < min_score or critical > 0 -> 422
+        mock_run_scan.return_value = {
+            **_mock_scan_payload("bad.com"),
+            "score": 65,
+            "summary": {"critical": 1, "warnings": 2, "passed": 8, "not_checked": 0},
+        }
+        fail = ci_client.post(
+            "/api/ci/check",
+            json={"domain": "bad.com", "min_score": 80, "fail_on_critical": True},
+            headers={"X-API-Key": "ci-secret-token"},
+        )
+        self.assertEqual(fail.status_code, 422)
+        body = fail.json()
+        self.assertFalse(body["passed"])
+        self.assertEqual(len(body["blocking_reasons"]), 2)
+
+    def test_pinned_transport_socket_pinning(self):
+        captured = {}
+
+        class _FakeInnerTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                captured["url"] = str(request.url)
+                captured["host"] = request.headers.get("host")
+                captured["sni"] = request.extensions.get("sni_hostname")
+                return httpx.Response(200, text="ok")
+
+        res = DomainResolution(domain="example.com", ipv4=["93.184.216.34"], ipv6=[])
+        transport = PinnedAsyncHTTPTransport(
+            inner=_FakeInnerTransport(),
+            resolution_cache={"example.com": res},
+        )
+        req = httpx.Request("GET", "https://example.com/test")
+        resp = asyncio.run(transport.handle_async_request(req))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(captured["url"], "https://93.184.216.34/test")
+        self.assertEqual(captured["host"], "example.com")
+        self.assertEqual(captured["sni"], "example.com")
+
+    def test_pqc_tls_client_hello_and_server_hello_parsing(self):
+        hello = build_pqc_client_hello("example.com")
+        self.assertEqual(hello[0], 0x16)
+        self.assertIn(b"example.com", hello)
+
+        # Build a synthetic TLS 1.3 ServerHello with key_share group 0x11EC (X25519MLKEM768)
+        ext_ks = struct.pack("!HHHH", 0x0033, 4, 0x11EC, 0)
+        sh_body = (
+            struct.pack("!H", 0x0303)
+            + (b"\x01" * 32)
+            + b"\x00"  # session_id len
+            + struct.pack("!H", 0x1301)
+            + b"\x00"  # compression
+            + struct.pack("!H", len(ext_ks))
+            + ext_ks
+        )
+        sh_hs = b"\x02" + len(sh_body).to_bytes(3, "big") + sh_body
+        record = struct.pack("!BHH", 0x16, 0x0303, len(sh_hs)) + sh_hs
+        self.assertEqual(parse_server_hello_key_share_group(record), 0x11EC)
+
+    def test_attack_chain_correlation_and_supply_chain_scoring(self):
+        findings = [
+            {"id": "cors_audit", "severity": "critical"},
+            {"id": "cookies", "severity": "warning"},
+            {"id": "csp", "severity": "warning"},
+            {"id": "sri", "severity": "warning"},
+            {"id": "spf", "severity": "warning"},
+            {"id": "dmarc", "severity": "warning"},
+        ]
+        chains = correlate_attack_chains(
+            findings,
+            {"mx": {"result": {"has_mx": True}}, "headers": {"result": {"cookies": [{"name": "sid"}]}}},
+        )
+        chain_ids = {c["id"] for c in chains}
+        self.assertIn("session_hijack_chain", chain_ids)
+        self.assertIn("xss_ato_chain", chain_ids)
+        self.assertIn("domain_spoofing_chain", chain_ids)
+
+        trust = compute_supply_chain_trust_score([
+            {"missing_sri_count": 2, "types": ["script"]},
+            {"missing_sri_count": 0, "types": ["iframe"]},
+        ])
+        self.assertEqual(trust, 100 - 24 - 8)
+        sc_finding = interpret_supply_chain({
+            "trust_score": trust,
+            "vendor_count": 2,
+            "missing_sri_total": 2,
+            "vendors": [],
+        })
+        self.assertEqual(sc_finding["status"], "WARNING")
+
+    @patch("main.run_scan", new_callable=AsyncMock)
+    def test_ed25519_signed_audit_proof_and_verify_endpoint(self, mock_run_scan):
+        mock_run_scan.return_value = _mock_scan_payload("example.com")
+
+        # Fetch signing public key PEM
+        pem_resp = self.client.get("/.well-known/sec-scan-signing-key.pem")
+        self.assertEqual(pem_resp.status_code, 200)
+        self.assertIn("BEGIN PUBLIC KEY", pem_resp.text)
+
+        # Fresh scan includes Ed25519 verification block
+        scan_resp = self.client.post("/api/scans", json={"domain": "example.com"})
+        self.assertEqual(scan_resp.status_code, 200)
+        report = scan_resp.json()
+        self.assertIn("verification", report)
+        self.assertEqual(report["verification"]["algorithm"], "Ed25519")
+
+        # Verify fresh report -> valid=True
+        v_fresh = self.client.post("/api/verify", json=report)
+        self.assertEqual(v_fresh.status_code, 200)
+        self.assertTrue(v_fresh.json()["valid"])
+
+        # Cached copy also verifies valid=True despite meta.cached=True
+        cached_report = self.client.post("/api/scans", json={"domain": "example.com"}).json()
+        self.assertTrue(cached_report["meta"]["cached"])
+        v_cached = self.client.post("/api/verify", json=cached_report)
+        self.assertTrue(v_cached.json()["valid"])
+
+        # Tampering with score breaks signature -> valid=False
+        tampered = {**report, "score": 100}
+        v_tampered = self.client.post("/api/verify", json=tampered)
+        self.assertFalse(v_tampered.json()["valid"])
 
 
 if __name__ == "__main__":

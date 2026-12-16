@@ -197,3 +197,40 @@ def interpret_ct_logs(result: dict) -> dict:
         "evidence": result,
         "raw_telemetry": result,
     }
+
+
+def interpret_asn_info(result: dict) -> dict:
+    """Convert Cymru ASN DNS lookup results into an informational finding."""
+    if not result.get("available"):
+        return {
+            "id": "asn_intel",
+            "category": "dns_security",
+            "title": "ASN & hosting provider lookup unavailable",
+            "severity": "info",
+            "status": "INFO",
+            "summary": result.get("error") or "Could not resolve ASN metadata via Cymru DNS.",
+            "why_it_matters": "Identifying the hosting ASN and BGP prefix helps verify expected cloud/CDN infrastructure.",
+            "recommendation": "Verify IP ownership and BGP routing via your DNS/hosting provider.",
+            "remediation": "Verify IP ownership and BGP routing via your DNS/hosting provider.",
+            "evidence": result,
+            "raw_telemetry": result,
+        }
+
+    asn = result.get("asn")
+    org = result.get("org_name") or "Unknown Organization"
+    cc = result.get("country_code") or "N/A"
+    prefix = result.get("bgp_prefix") or "N/A"
+
+    return {
+        "id": "asn_intel",
+        "category": "dns_security",
+        "title": f"Hosted on AS{asn} ({org})",
+        "severity": "info",
+        "status": "INFO",
+        "summary": f"IP {result.get('ip')} routes via AS{asn} ({org}), prefix {prefix} ({cc}).",
+        "why_it_matters": "Confirming the Autonomous System and BGP prefix helps detect unexpected origin routing or third-party hosting.",
+        "recommendation": "Ensure the resolved ASN matches your expected CDN, cloud, or origin hosting provider.",
+        "remediation": "Ensure the resolved ASN matches your expected CDN, cloud, or origin hosting provider.",
+        "evidence": result,
+        "raw_telemetry": result,
+    }

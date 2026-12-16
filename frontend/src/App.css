@@ -2492,3 +2492,840 @@ footer {
     align-items: flex-start;
   }
 }
+
+
+/* ========================================= */
+/* v2.2 TOPOLOGY MAP, COMMAND PALETTE, BADGE MODAL */
+/* ========================================= */
+
+.cmd-trigger {
+  cursor: pointer;
+  color: #e4eee6;
+  transition: 0.18s;
+}
+
+.cmd-trigger:hover {
+  border-color: #39ff88;
+  color: #39ff88;
+}
+
+/* Attack Surface Topology */
+.topology-panel {
+  margin-bottom: 48px;
+  padding: 20px 24px;
+  border: 1px solid #26352a;
+  background: rgba(11, 17, 13, 0.9);
+}
+
+.topology-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.topology-eyebrow {
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  letter-spacing: 1.5px;
+  color: #39ff88;
+  margin-right: 10px;
+}
+
+.topology-title {
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  letter-spacing: 1.5px;
+  color: #9fb0a5;
+}
+
+.topology-svg-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.topology-svg {
+  width: 100%;
+  min-width: 780px;
+  height: auto;
+  display: block;
+}
+
+/* Shared Modal Backdrop */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  background: rgba(4, 7, 5, 0.78);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 90px 18px 24px;
+}
+
+/* Command Palette */
+.palette-modal {
+  width: 100%;
+  max-width: 640px;
+  border: 1px solid #39ff88;
+  background: #0a100c;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+}
+
+.palette-input-row {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid #233227;
+  background: #070b08;
+}
+
+.palette-input-row input {
+  width: 100%;
+  padding: 16px 14px;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #e4eee6;
+  font-family: "Courier New", monospace;
+  font-size: 13px;
+}
+
+.palette-esc {
+  margin-right: 14px;
+  padding: 3px 7px;
+  border: 1px solid #2b3a2f;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  color: #6b7b70;
+}
+
+.palette-list {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.palette-empty {
+  padding: 26px;
+  text-align: center;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #67776c;
+}
+
+.palette-item {
+  width: 100%;
+  padding: 12px 16px;
+  border: none;
+  border-bottom: 1px solid #162019;
+  background: transparent;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.palette-item.active,
+.palette-item:hover {
+  background: rgba(57, 255, 136, 0.08);
+}
+
+.palette-item > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.palette-group {
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1.2px;
+  color: #39ff88;
+}
+
+.palette-label {
+  font-family: "Courier New", monospace;
+  font-size: 12px;
+  color: #dce8df;
+}
+
+.palette-hint {
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  color: #7c8d82;
+  white-space: nowrap;
+}
+
+/* Badge Modal */
+.badge-modal {
+  width: 100%;
+  max-width: 660px;
+  padding: 24px;
+  border: 1px solid #2e4033;
+  background: #0a100c;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+}
+
+.modal-close-btn {
+  background: transparent;
+  border: 1px solid #2c3b30;
+  color: #8ea095;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  letter-spacing: 1px;
+}
+
+.modal-close-btn:hover {
+  border-color: #39ff88;
+  color: #39ff88;
+}
+
+.badge-preview-box {
+  padding: 20px;
+  margin-bottom: 16px;
+  border: 1px dashed #26362a;
+  background: #070b08;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+
+.badge-snippet-block {
+  margin-top: 12px;
+  border: 1px solid #253629;
+  background: #070b08;
+}
+
+.badge-snippet-block pre {
+  padding: 12px;
+  overflow-x: auto;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #bde6cb;
+}
+
+
+/* ========================================= */
+/* v3.5 DRIFT, COMPLIANCE, DIFF TABLE, CI MODAL */
+/* ========================================= */
+
+.score-number-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.delta-badge {
+  padding: 5px 9px;
+  border: 1px solid currentColor;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+.delta-badge.delta-up {
+  color: #39ff88;
+  background: rgba(57, 255, 136, 0.08);
+}
+
+.delta-badge.delta-down {
+  color: #ff5a5a;
+  background: rgba(255, 90, 90, 0.08);
+}
+
+.grade-spark-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.drift-sparkline-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.sparkline-label {
+  font-family: "Courier New", monospace;
+  font-size: 8.5px;
+  letter-spacing: 1px;
+  color: #6b7c71;
+}
+
+.drift-sparkline-svg {
+  border: 1px solid #1f2d23;
+  background: #070b08;
+}
+
+.regression-banner {
+  margin-bottom: 22px;
+  padding: 13px 16px;
+  border-left: 2px solid #ff5a5a;
+  background: rgba(255, 90, 90, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #ff8e8e;
+}
+
+.regression-banner span {
+  font-size: 10px;
+  color: #d7a6a6;
+}
+
+/* Compliance Readiness Strip */
+.compliance-strip {
+  margin-bottom: 36px;
+  padding: 20px 24px;
+  border: 1px solid #26352a;
+  background: rgba(11, 17, 13, 0.9);
+}
+
+.compliance-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+}
+
+.compliance-card {
+  text-align: left;
+  padding: 15px 16px;
+  border: 1px solid #243228;
+  background: #080d0a;
+  color: inherit;
+  cursor: pointer;
+  transition: 0.2s;
+}
+
+.compliance-card:hover,
+.compliance-card.active {
+  border-color: #39ff88;
+  background: rgba(57, 255, 136, 0.05);
+}
+
+.comp-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  color: #9ab0a2;
+}
+
+.comp-top strong {
+  font-size: 14px;
+}
+
+.compliance-card.comp-high .comp-top strong {
+  color: #39ff88;
+}
+
+.compliance-card.comp-mid .comp-top strong {
+  color: #ffb020;
+}
+
+.compliance-card.comp-low .comp-top strong {
+  color: #ff5a5a;
+}
+
+.compliance-card.comp-mid .cat-bar-fill {
+  background: #ffb020;
+}
+
+.compliance-card.comp-low .cat-bar-fill {
+  background: #ff5a5a;
+}
+
+.comp-meta {
+  display: flex;
+  justify-content: space-between;
+  font-family: "Courier New", monospace;
+  font-size: 9px;
+  color: #627267;
+}
+
+/* Diff Comparison Table */
+.diff-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+}
+
+.diff-table th,
+.diff-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid #1d2a21;
+  color: #b7c6bc;
+}
+
+.diff-table th {
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: #39ff88;
+  background: #0a100c;
+}
+
+.diff-table tr.diff-row {
+  background: rgba(255, 176, 32, 0.05);
+}
+
+.diff-key {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: #dce8df !important;
+  font-weight: bold;
+}
+
+.diff-key span {
+  font-size: 9.5px;
+  font-weight: normal;
+  color: #6a7b70;
+}
+
+/* CI/CD Gate Controls */
+.ci-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.ci-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  color: #93a499;
+}
+
+.ci-slider-row strong {
+  color: #39ff88;
+}
+
+.ci-slider-row input[type="range"] {
+  accent-color: #39ff88;
+}
+
+.ci-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  color: #93a499;
+  cursor: pointer;
+}
+
+.ci-checkbox-row input {
+  accent-color: #39ff88;
+}
+
+@media (max-width: 800px) {
+  .compliance-grid {
+    grid-template-columns: 1fr;
+  }
+  .grade-spark-col {
+    align-items: flex-start;
+  }
+}
+
+
+/* ========================================= */
+/* v4.0 BENTO DASHBOARD, ATTACK CHAINS, SUPPLY CHAIN & VERIFIER */
+/* ========================================= */
+
+.ver-tag {
+  font-size: 10px;
+  font-family: "Courier New", monospace;
+  color: #39ff88;
+  vertical-align: middle;
+  margin-left: 4px;
+}
+
+.preset-row {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-family: "Courier New", monospace;
+  font-size: 9.5px;
+  color: #5b6d62;
+}
+
+.preset-chip {
+  padding: 4px 9px;
+  background: #0a100c;
+  border: 1px solid #26352a;
+  color: #8ea196;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+  transition: 0.15s;
+}
+
+.preset-chip:hover {
+  border-color: #39ff88;
+  color: #39ff88;
+}
+
+/* 3-Column Bento Dashboard */
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-bottom: 32px;
+}
+
+.bento-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.infra-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.infra-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #1d2a21;
+  font-family: "Courier New", monospace;
+  font-size: 10px;
+}
+
+.infra-row span {
+  color: #627368;
+  white-space: nowrap;
+}
+
+.infra-row strong {
+  color: #dce8df;
+  text-align: right;
+  word-break: break-word;
+}
+
+.crypto-pills {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.crypto-pill {
+  padding: 5px 9px;
+  border: 1px solid #2b3a2f;
+  background: #090e0b;
+  font-family: "Courier New", monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.8px;
+}
+
+.crypto-pill.pill-ok {
+  border-color: rgba(57, 255, 136, 0.45);
+  color: #39ff88;
+  background: rgba(57, 255, 136, 0.06);
+}
+
+.crypto-pill.pill-muted {
+  color: #7c8e83;
+}
+
+.crypto-pill.clickable {
+  cursor: pointer;
+}
+
+.crypto-pill.clickable:hover {
+  background: #39ff88;
+  color: #071008;
+}
+
+.bento-counters {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.bento-counter {
+  padding: 10px 8px;
+  border: 1px solid #212e24;
+  background: #080d09;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.bento-counter .summary-number {
+  font-size: 24px;
+}
+
+.bento-card .compliance-strip {
+  margin-bottom: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.bento-card .compliance-grid {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+
+.bento-card .compliance-card {
+  padding: 10px 12px;
+}
+
+/* Segmented View Switcher */
+.view-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 28px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #1f2b22;
+}
+
+.switch-tab {
+  padding: 10px 16px;
+  background: rgba(11, 17, 13, 0.9);
+  border: 1px solid #29382d;
+  color: #84968a;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+  font-size: 10.5px;
+  letter-spacing: 1px;
+  transition: 0.18s;
+}
+
+.switch-tab:hover,
+.switch-tab.active {
+  border-color: #39ff88;
+  color: #39ff88;
+  background: rgba(57, 255, 136, 0.07);
+}
+
+/* Compound Attack Chains */
+.chains-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-bottom: 40px;
+}
+
+.chain-card {
+  padding: 24px;
+  border: 1px solid #2b3b2f;
+  background: rgba(11, 17, 13, 0.92);
+}
+
+.chain-card.critical {
+  border-left: 3px solid #ff5a5a;
+}
+
+.chain-card.warning {
+  border-left: 3px solid #ffb020;
+}
+
+.chain-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.chain-top h3 {
+  font-size: 18px;
+  color: #e4eee6;
+}
+
+.chain-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.chain-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.chain-node {
+  padding: 9px 12px;
+  border: 1px solid #2c3d31;
+  background: #080d09;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+  font-family: "Courier New", monospace;
+}
+
+.chain-node strong {
+  font-size: 10px;
+  color: #39ff88;
+}
+
+.chain-node span {
+  font-size: 10.5px;
+  color: #cddad1;
+  max-width: 210px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chain-node.sev-critical {
+  border-color: rgba(255, 90, 90, 0.6);
+}
+
+.chain-node.sev-critical strong {
+  color: #ff5a5a;
+}
+
+.chain-node.sev-warning {
+  border-color: rgba(255, 176, 32, 0.5);
+}
+
+.chain-node.sev-warning strong {
+  color: #ffb020;
+}
+
+.chain-node.chain-outcome {
+  cursor: default;
+  border-color: #ff5a5a;
+  background: rgba(255, 90, 90, 0.08);
+}
+
+.chain-node.chain-outcome strong {
+  color: #ff7a7a;
+}
+
+.chain-narrative {
+  font-size: 13px;
+  line-height: 1.65;
+  color: #a4b4aa;
+  margin-bottom: 14px;
+}
+
+.chain-priority {
+  padding: 10px 14px;
+  border-left: 2px solid #39ff88;
+  background: #070b08;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: "Courier New", monospace;
+}
+
+.chain-priority span {
+  font-size: 9px;
+  letter-spacing: 1px;
+  color: #627368;
+}
+
+.chain-priority strong {
+  font-size: 11px;
+  color: #dce8df;
+}
+
+/* Supply Chain Stats */
+.supply-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+/* Verify Report Modal */
+.verify-desc {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #93a499;
+  margin-bottom: 14px;
+}
+
+.verify-file-row {
+  margin-bottom: 10px;
+}
+
+.verify-textarea {
+  width: 100%;
+  padding: 12px;
+  background: #070b08;
+  border: 1px solid #2b3a2f;
+  color: #d6e4da;
+  font-family: "Courier New", monospace;
+  font-size: 11px;
+  outline: none;
+  resize: vertical;
+}
+
+.verify-textarea:focus {
+  border-color: #39ff88;
+}
+
+.verify-result-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: "Courier New", monospace;
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.verify-result-box.verify-valid {
+  border-left: 2px solid #39ff88;
+  background: rgba(57, 255, 136, 0.08);
+  color: #9ef8be;
+}
+
+.verify-result-box.verify-invalid {
+  border-left: 2px solid #ff5a5a;
+  background: rgba(255, 90, 90, 0.08);
+  color: #ff9c9c;
+}
+
+@media (max-width: 1100px) {
+  .bento-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 700px) {
+  .supply-stats-row {
+    grid-template-columns: 1fr;
+  }
+}

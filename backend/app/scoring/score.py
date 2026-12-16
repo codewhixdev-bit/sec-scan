@@ -1,3 +1,5 @@
+from app.scoring.compliance import build_compliance_summary, get_finding_compliance
+
 CHECK_WEIGHTS = {
     # Transport (35)
     "https": 15,
@@ -60,7 +62,7 @@ def update_summary(severity: str | None, counters: dict) -> None:
 
 
 def _normalize_finding(finding: dict) -> dict:
-    """Ensure every finding includes both UI keys and unified status/remediation/raw_telemetry."""
+    """Ensure every finding includes UI keys, unified schema keys, and compliance tags."""
     severity = finding.get("severity", "info")
     if "status" not in finding:
         finding["status"] = SEVERITY_TO_STATUS.get(severity, "INFO")
@@ -68,6 +70,8 @@ def _normalize_finding(finding: dict) -> dict:
         finding["remediation"] = finding["recommendation"]
     if "raw_telemetry" not in finding and "evidence" in finding:
         finding["raw_telemetry"] = finding["evidence"]
+    if "compliance" not in finding:
+        finding["compliance"] = get_finding_compliance(finding.get("id"))
     return finding
 
 
@@ -75,17 +79,21 @@ def _collect_findings(checks: dict) -> list[dict]:
     """Flatten single and list findings from checks in deterministic order."""
     collected: list[dict] = []
 
-    ordered_single = ["https", "tls"]
+    ordered_single = ["https", "http3", "tls"]
     ordered_multi = ["headers", "content", "exposure"]
     ordered_dns = [
+        "js_secrets",
+        "supply_chain",
         "spf",
         "dmarc",
         "dkim",
+        "email_spoofing_matrix",
         "email_transport",
         "dnssec",
         "caa",
         "subdomain_takeover",
         "ct_logs",
+        "asn_intel",
     ]
 
     for key in ordered_single:
@@ -177,9 +185,12 @@ def calculate_score(checks: dict) -> dict:
             "critical": st["critical"],
         }
 
+    compliance_summary = build_compliance_summary(findings)
+
     return {
         "score": score,
         "summary": counters,
         "categories": categories_out,
+        "compliance_summary": compliance_summary,
         "findings": findings,
     }

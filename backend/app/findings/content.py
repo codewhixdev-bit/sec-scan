@@ -159,3 +159,59 @@ def interpret_content(result: dict) -> list[dict]:
         })
 
     return findings
+
+
+def interpret_js_secrets(result: dict) -> dict:
+    """Convert client-side JS bundle secret scan results into a finding."""
+    secrets = result.get("secrets_found", [])
+    telemetry = {
+        "scripts_scanned": result.get("scripts_scanned", 0),
+        "script_urls": result.get("script_urls", []),
+        "secrets_found": secrets,
+    }
+
+    if secrets:
+        types = sorted({s["type"] for s in secrets})
+        return {
+            "id": "js_bundle_secrets",
+            "category": "exposure",
+            "title": f"Leaked secret(s) detected in public JS bundle ({', '.join(types)})",
+            "severity": "critical",
+            "status": "CRITICAL",
+            "summary": (
+                f"Scanned {telemetry['scripts_scanned']} same-origin JS bundle(s) and found "
+                f"{len(secrets)} potential hardcoded secret(s): "
+                + ", ".join(f"{s['type']} ({s['masked']})" for s in secrets[:5])
+            ),
+            "why_it_matters": (
+                "Private API keys or service tokens embedded in client-side JavaScript are "
+                "publicly readable by any visitor and can lead to account or cloud compromise."
+            ),
+            "recommendation": (
+                "Revoke and rotate the exposed key(s) immediately, move secret-bearing calls to "
+                "a backend proxy, and add pre-commit/CI secret scanning."
+            ),
+            "remediation": (
+                "Revoke and rotate the exposed key(s) immediately, move secret-bearing calls to "
+                "a backend proxy, and add pre-commit/CI secret scanning."
+            ),
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    return {
+        "id": "js_bundle_secrets",
+        "category": "exposure",
+        "title": "No leaked secrets detected in scanned JS bundles",
+        "severity": "info",
+        "status": "SECURE",
+        "summary": (
+            f"Scanned {telemetry['scripts_scanned']} same-origin JS bundle(s) for AWS, Stripe, "
+            "Google API, and service JWT keys; none found."
+        ),
+        "why_it_matters": "Keeping private credentials out of frontend bundles prevents client-side secret harvesting.",
+        "recommendation": "Continue keeping private keys server-side and using automated secret scanning in CI.",
+        "remediation": "Continue keeping private keys server-side and using automated secret scanning in CI.",
+        "evidence": telemetry,
+        "raw_telemetry": telemetry,
+    }

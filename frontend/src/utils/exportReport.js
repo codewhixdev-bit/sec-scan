@@ -1,3 +1,5 @@
+import { getRemediationPresets } from "./remediationPresets";
+
 export function downloadJsonReport(scanResult) {
   const blob = new Blob([JSON.stringify(scanResult, null, 2)], {
     type: "application/json",
@@ -39,7 +41,7 @@ export function downloadMarkdownReport(scanResult) {
     lines.push(`- **Category:** ${f.category || "general"}`);
     lines.push(`- **Analysis:** ${f.summary}`);
     lines.push(`- **Why it matters:** ${f.why_it_matters}`);
-    lines.push(`- **Recommended action:** ${f.recommendation}`);
+    lines.push(`- **Recommended action:** ${f.remediation || f.recommendation}`);
     if (f.fix_snippet?.code) {
       lines.push("", "```" + (f.fix_snippet.language || ""), f.fix_snippet.code, "```");
     }
@@ -48,6 +50,67 @@ export function downloadMarkdownReport(scanResult) {
 
   const blob = new Blob([lines.join("\n")], { type: "text/markdown" });
   triggerDownload(blob, `sec-scan-${scanResult.domain}.md`);
+}
+
+export function downloadHardeningPack(scanResult) {
+  const issues = (scanResult.findings || []).filter(
+    (f) => f.severity === "critical" || f.severity === "warning"
+  );
+
+  const httpFixes = [];
+  const dnsFixes = [];
+  const checklistFixes = [];
+
+  for (const f of issues) {
+    const presets = getRemediationPresets(f);
+    const nginxOrFirst = presets.find((p) => p.id === "nginx") || presets[0];
+
+    if (f.category === "email_auth" || f.category === "dns_security") {
+      if (nginxOrFirst?.code) {
+        dnsFixes.push(`# [${f.severity.toUpperCase()}] ${f.title}\n${nginxOrFirst.code}`);
+      } else {
+        checklistFixes.push(
+          `# [${f.severity.toUpperCase()}] ${f.title}\n# Action: ${f.remediation || f.recommendation}`
+        );
+      }
+    } else if (nginxOrFirst?.code) {
+      httpFixes.push(`# [${f.severity.toUpperCase()}] ${f.title}\n${nginxOrFirst.code}`);
+    } else {
+      checklistFixes.push(
+        `# [${f.severity.toUpperCase()}] ${f.title}\n# Action: ${f.remediation || f.recommendation}`
+      );
+    }
+  }
+
+  const bundle = [
+    `# ============================================================================`,
+    `# SEC//SCAN BULK HARDENING PACK`,
+    `# TARGET: ${scanResult.domain} | SCORE: ${scanResult.score}/100`,
+    `# GENERATED: ${new Date().toISOString()}`,
+    `# ISSUES COVERED: ${issues.length} (${scanResult.summary?.critical ?? 0} CRITICAL, ${scanResult.summary?.warnings ?? 0} WARNING)`,
+    `# ============================================================================`,
+    "",
+    `# ----------------------------------------------------------------------------`,
+    `# SECTION 01 // HTTP SECURITY HEADERS & SERVER CONFIG (NGINX / EDGE)`,
+    `# ----------------------------------------------------------------------------`,
+    ...(httpFixes.length ? httpFixes : ["# No pending HTTP/Server header remediations."]),
+    "",
+    `# ----------------------------------------------------------------------------`,
+    `# SECTION 02 // DNS & EMAIL AUTHENTICATION RECORDS (ZONE FILE)`,
+    `# ----------------------------------------------------------------------------`,
+    ...(dnsFixes.length ? dnsFixes : ["# No pending DNS/Email record remediations."]),
+    "",
+    `# ----------------------------------------------------------------------------`,
+    `# SECTION 03 // MANUAL / INFRASTRUCTURE CHECKLIST`,
+    `# ----------------------------------------------------------------------------`,
+    ...(checklistFixes.length
+      ? checklistFixes
+      : ["# No additional manual remediation items."]),
+    "",
+  ].join("\n\n");
+
+  const blob = new Blob([bundle], { type: "text/plain;charset=utf-8" });
+  triggerDownload(blob, `sec-scan-${scanResult.domain}-hardening.conf`);
 }
 
 function triggerDownload(blob, filename) {

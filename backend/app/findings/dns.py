@@ -354,3 +354,128 @@ def interpret_dkim(result: dict, mx_result: dict | None = None) -> dict:
         "evidence": telemetry,
         "raw_telemetry": telemetry,
     }
+
+
+def evaluate_spoofing_matrix(
+    mx_result: dict,
+    spf_result: dict,
+    dkim_result: dict,
+    dmarc_result: dict,
+) -> dict:
+    """Compute a structured Email Spoofing Risk Matrix from MX, SPF, DKIM, and DMARC."""
+    has_mx = bool(mx_result.get("has_mx"))
+    mx_records = mx_result.get("records") or []
+    is_null_mx = any(
+        rec.strip() == "0 ." or rec.strip().endswith(" .")
+        for rec in mx_records
+    )
+
+    spf_valid = bool(spf_result.get("present") and spf_result.get("valid"))
+    spf_policy = spf_result.get("policy")
+    spf_strict = spf_valid and spf_policy == "hardfail"
+    spf_aligned = spf_valid and spf_policy in ("hardfail", "softfail")
+
+    dkim_active = any(
+        item.get("public_key_present")
+        for item in (dkim_result.get("discovered") or [])
+    )
+
+    dmarc_valid = bool(dmarc_result.get("present") and dmarc_result.get("valid"))
+    dmarc_policy = dmarc_result.get("policy") if dmarc_valid else None
+    dmarc_sp = dmarc_result.get("subdomain_policy") if dmarc_valid else None
+
+    if dmarc_policy == "reject" and (spf_aligned or dkim_active):
+        direct_spoofing = "PROTECTED"
+    elif dmarc_policy in ("quarantine", "reject"):
+        direct_spoofing = "PARTIAL"
+    else:
+        direct_spoofing = "VULNERABLE"
+
+    effective_sp = dmarc_sp or dmarc_policy
+    subdomain_spoofing = "PROTECTED" if effective_sp == "reject" else "VULNERABLE"
+
+    # Parked / non-mail domain risk: no active MX (or Null MX missing) and lacks v=spf1 -all + p=reject
+    non_mail_domain = (not has_mx) or is_null_mx
+    parked_hardened = is_null_mx and spf_strict and dmarc_policy == "reject"
+    if non_mail_domain and not (spf_strict and dmarc_policy == "reject"):
+        parked_risk = "WARNING"
+    elif non_mail_domain and not is_null_mx:
+        parked_risk = "WARNING"
+    else:
+        parked_risk = "PROTECTED" if parked_hardened or has_mx else "WARNING"
+
+    return {
+        "direct_domain_spoofing": direct_spoofing,
+        "subdomain_spoofing": subdomain_spoofing,
+        "parked_domain_risk": parked_risk,
+        "signals": {
+            "has_mx": has_mx,
+            "null_mx": is_null_mx,
+            "spf_strict_hardfail": spf_strict,
+            "dkim_active": dkim_active,
+            "dmarc_policy": dmarc_policy,
+            "dmarc_subdomain_policy": dmarc_sp,
+        },
+    }
+
+
+def interpret_spoofing_matrix(
+    mx_result: dict,
+    spf_result: dict,
+    dkim_result: dict,
+    dmarc_result: dict,
+) -> dict:
+    """Convert the Email Spoofing Risk Matrix into an informational finding."""
+    matrix = evaluate_spoofing_matrix(mx_result, spf_result, dkim_result, dmarc_result)
+    direct = matrix["direct_domain_spoofing"]
+    sub = matrix["subdomain_spoofing"]
+    parked = matrix["parked_domain_risk"]
+    telemetry = {"spoofing_matrix": matrix}
+
+    if direct == "PROTECTED" and sub == "PROTECTED" and parked != "WARNING":
+        return {
+            "id": "email_spoofing_matrix",
+            "category": "email_auth",
+            "title": "Email spoofing matrix: protected across domain & subdomains",
+            "severity": "info",
+            "status": "SECURE",
+            "summary": (
+                f"Direct spoofing: {direct}, Subdomain spoofing: {sub}, Parked domain risk: {parked}."
+            ),
+            "why_it_matters": "Aligned SPF/DKIM with DMARC p=reject prevents attackers from forging your root domain or subdomains.",
+            "recommendation": "Keep DMARC enforcement at p=reject (with sp=reject) and monitor aggregate reports.",
+            "remediation": "Keep DMARC enforcement at p=reject (with sp=reject) and monitor aggregate reports.",
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    is_vulnerable = direct == "VULNERABLE" or sub == "VULNERABLE" or parked == "WARNING"
+    return {
+        "id": "email_spoofing_matrix",
+        "category": "email_auth",
+        "title": f"Email spoofing risk matrix ({direct} direct / {sub} subdomain)",
+        "severity": "warning" if is_vulnerable else "info",
+        "status": "WARNING" if is_vulnerable else "INFO",
+        "summary": (
+            f"Direct domain spoofing: {direct} | Subdomain spoofing: {sub} | Parked domain risk: {parked}."
+        ),
+        "why_it_matters": (
+            "Without DMARC p=reject (plus sp=reject) and aligned SPF/DKIM—or Null MX + 'v=spf1 -all' "
+            "for non-sending domains—attackers can spoof emails from your domain or unused subdomains."
+        ),
+        "recommendation": (
+            "Enforce DMARC p=reject; sp=reject with aligned SPF/DKIM, or publish Null MX (MX 0 .) "
+            "and 'v=spf1 -all' on non-mail domains."
+        ),
+        "remediation": (
+            "Enforce DMARC p=reject; sp=reject with aligned SPF/DKIM, or publish Null MX (MX 0 .) "
+            "and 'v=spf1 -all' on non-mail domains."
+        ),
+        "fix_snippet": {
+            "language": "dns",
+            "label": "NON-SENDING / ENFORCED EMAIL DNS",
+            "code": 'MX @ 0 .\nTXT @ "v=spf1 -all"\nTXT _dmarc "v=DMARC1; p=reject; sp=reject"',
+        },
+        "evidence": telemetry,
+        "raw_telemetry": telemetry,
+    }

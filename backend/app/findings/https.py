@@ -100,3 +100,44 @@ def interpret_https(result: dict) -> dict:
         ),
         "evidence": evidence,
     }
+
+
+def interpret_http3(result: dict) -> dict:
+    """Convert Alt-Svc HTTP/3 & QUIC discovery into an informational transport finding."""
+    h3_supported = bool(result.get("http3_supported"))
+    telemetry = {
+        "http3_supported": h3_supported,
+        "alt_svc": result.get("alt_svc"),
+        "h3_endpoints": result.get("h3_endpoints", []),
+    }
+
+    if h3_supported:
+        return {
+            "id": "http3",
+            "category": "transport",
+            "title": "HTTP/3 (QUIC) advertised via Alt-Svc",
+            "severity": "info",
+            "status": "SECURE",
+            "summary": (
+                f"Server advertises HTTP/3 endpoints ({', '.join(telemetry['h3_endpoints'])})."
+            ),
+            "why_it_matters": "HTTP/3 over QUIC provides built-in TLS 1.3 transport encryption and faster connection establishment.",
+            "recommendation": "Keep Alt-Svc HTTP/3 enabled alongside HTTP/2 fallback.",
+            "remediation": "Keep Alt-Svc HTTP/3 enabled alongside HTTP/2 fallback.",
+            "evidence": telemetry,
+            "raw_telemetry": telemetry,
+        }
+
+    return {
+        "id": "http3",
+        "category": "transport",
+        "title": "HTTP/3 (QUIC) not advertised in Alt-Svc",
+        "severity": "info",
+        "status": "INFO",
+        "summary": "No Alt-Svc h3 advertisement was detected on the HTTPS response.",
+        "why_it_matters": "HTTP/3 reduces TLS handshake latency and improves resilience on lossy mobile networks.",
+        "recommendation": "Enable HTTP/3 / QUIC at your CDN or web server if supported.",
+        "remediation": "Enable HTTP/3 / QUIC at your CDN or web server if supported.",
+        "evidence": telemetry,
+        "raw_telemetry": telemetry,
+    }

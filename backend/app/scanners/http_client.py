@@ -8,11 +8,12 @@ import httpx
 from app.core.security import (
     DomainResolution,
     SSRFBlockedError,
+    is_public_ip,
     resolve_and_validate_host,
 )
 
 MAX_STREAM_BYTES = 1_572_864  # 1.5 MB strict download cutoff
-USER_AGENT = "SEC-SCAN/2.0 (+https://sec-scan.codewhix.lol)"
+USER_AGENT = "SEC-SCAN/4.0 (+https://sec-scan.codewhix.lol)"
 
 
 @dataclass
@@ -59,6 +60,98 @@ def _build_pinned_request_args(
     return pinned_url, headers, extensions
 
 
+class PinnedAsyncHTTPTransport(httpx.AsyncBaseTransport):
+    """
+    Custom httpx.AsyncBaseTransport that prevents DNS-rebinding TOCTOU attacks by:
+    1. Resolving & validating the target host once per hop (or reusing a pre-validated DomainResolution).
+    2. Pinning the underlying socket connection directly to the validated public IP.
+    3. Preserving the original hostname in the Host header and TLS sni_hostname extension.
+    """
+
+    def __init__(
+        self,
+        *,
+        inner: httpx.AsyncBaseTransport | None = None,
+        resolution_cache: dict[str, DomainResolution] | None = None,
+        **kwargs,
+    ) -> None:
+        self._inner = inner or httpx.AsyncHTTPTransport(**kwargs)
+        self._resolution_cache: dict[str, DomainResolution] = (
+            resolution_cache if resolution_cache is not None else {}
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme not in ("http", "https") or not url.host:
+            raise SSRFBlockedError(f"Unsupported or invalid target URL: {url}")
+
+        host = url.host.lower()
+        # Allow explicit pre-resolved DomainResolution via extension or cache
+        resolution: DomainResolution | None = request.extensions.get("pinned_resolution")
+        if resolution is None or resolution.domain != host:
+            resolution = self._resolution_cache.get(host)
+        if resolution is None:
+            # If host is already an IP literal, verify it's public; else resolve via DNS
+            try:
+                ipaddress.ip_address(host.strip("[]"))
+                if not is_public_ip(host.strip("[]")):
+                    raise SSRFBlockedError(f"Blocked non-public IP: {host}")
+                pinned_ip = host.strip("[]")
+                pinned_url_str = str(url)
+                pinned_headers = dict(request.headers)
+                pinned_ext = dict(request.extensions)
+            except ValueError:
+                resolution = await resolve_and_validate_host(host)
+                self._resolution_cache[host] = resolution
+                pinned_url_str, pin_hdrs, pin_ext = _build_pinned_request_args(
+                    str(url), resolution
+                )
+                merged_headers = httpx.Headers(request.headers)
+                for k, v in pin_hdrs.items():
+                    merged_headers[k] = v
+                pinned_headers = merged_headers
+                pinned_ext = {**dict(request.extensions), **pin_ext}
+        else:
+            pinned_url_str, pin_hdrs, pin_ext = _build_pinned_request_args(
+                str(url), resolution
+            )
+            merged_headers = httpx.Headers(request.headers)
+            for k, v in pin_hdrs.items():
+                merged_headers[k] = v
+            pinned_headers = merged_headers
+            pinned_ext = {**dict(request.extensions), **pin_ext}
+
+        pinned_ext.pop("pinned_resolution", None)
+        pinned_request = httpx.Request(
+            method=request.method,
+            url=pinned_url_str,
+            headers=pinned_headers,
+            stream=request.stream,
+            extensions=pinned_ext,
+        )
+        return await self._inner.handle_async_request(pinned_request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def create_pinned_async_client(
+    *,
+    timeout: httpx.Timeout | float = 10.0,
+    headers: dict[str, str] | None = None,
+    initial_resolution: DomainResolution | None = None,
+) -> httpx.AsyncClient:
+    res_cache = {}
+    if initial_resolution is not None:
+        res_cache[initial_resolution.domain] = initial_resolution
+    transport = PinnedAsyncHTTPTransport(resolution_cache=res_cache)
+    return httpx.AsyncClient(
+        transport=transport,
+        timeout=timeout,
+        headers=headers,
+    )
+
+
 async def safe_fetch(
     url: str,
     client: httpx.AsyncClient,
@@ -77,6 +170,9 @@ async def safe_fetch(
     redirect_chain: list[dict] = []
     start = time.perf_counter()
     cap = min(max_body_bytes, MAX_STREAM_BYTES)
+    uses_pinned_transport = isinstance(
+        getattr(client, "_transport", None), PinnedAsyncHTTPTransport
+    )
 
     for hop in range(max_redirects + 1):
         parsed = httpx.URL(current_url)
@@ -88,15 +184,22 @@ async def safe_fetch(
         else:
             resolution = await resolve_and_validate_host(parsed.host)
 
-        pinned_url, pin_headers, extensions = _build_pinned_request_args(
-            current_url, resolution
-        )
-        req_headers = {**(extra_headers or {}), **pin_headers}
+        if uses_pinned_transport:
+            target_url = current_url
+            req_headers = dict(extra_headers or {})
+            extensions = {"pinned_resolution": resolution}
+        else:
+            pinned_url, pin_headers, extensions = _build_pinned_request_args(
+                current_url, resolution
+            )
+            target_url = pinned_url
+            req_headers = {**(extra_headers or {}), **pin_headers}
+
         hop_start = time.perf_counter()
 
         async with client.stream(
             "GET",
-            pinned_url,
+            target_url,
             headers=req_headers,
             extensions=extensions,
             follow_redirects=False,
@@ -180,6 +283,9 @@ async def trace_http_redirect(
     }
 
     current_url = f"http://{domain}"
+    uses_pinned_transport = isinstance(
+        getattr(client, "_transport", None), PinnedAsyncHTTPTransport
+    )
 
     try:
         for hop in range(max_hops + 1):
@@ -192,15 +298,23 @@ async def trace_http_redirect(
             else:
                 resolution = await resolve_and_validate_host(parsed.host)
 
-            pinned_url, pin_headers, extensions = _build_pinned_request_args(
-                current_url, resolution
-            )
+            if uses_pinned_transport:
+                target_url = current_url
+                req_headers = {}
+                extensions = {"pinned_resolution": resolution}
+            else:
+                pinned_url, pin_headers, extensions = _build_pinned_request_args(
+                    current_url, resolution
+                )
+                target_url = pinned_url
+                req_headers = pin_headers
+
             hop_start = time.perf_counter()
 
             async with client.stream(
                 "GET",
-                pinned_url,
-                headers=pin_headers,
+                target_url,
+                headers=req_headers,
                 extensions=extensions,
                 follow_redirects=False,
             ) as response:

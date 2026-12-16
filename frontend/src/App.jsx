@@ -1,7 +1,18 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import "./App.css";
+import AttackChainsView from "./components/AttackChainsView";
+import AttackSurfaceMap from "./components/AttackSurfaceMap";
+import BadgeModal from "./components/BadgeModal";
+import CiGateModal from "./components/CiGateModal";
+import CommandPalette from "./components/CommandPalette";
+import CompareView from "./components/CompareView";
+import ComplianceStrip from "./components/ComplianceStrip";
+import DriftSparkline from "./components/DriftSparkline";
+import SupplyChainPanel from "./components/SupplyChainPanel";
 import TurnstileWidget from "./components/TurnstileWidget";
+import VerifyReportModal from "./components/VerifyReportModal";
 import {
+  downloadHardeningPack,
   downloadJsonReport,
   downloadMarkdownReport,
 } from "./utils/exportReport";
@@ -18,17 +29,18 @@ const API_URL =
 const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY || "";
 
 const HISTORY_KEY = "sec_scan_history_v2";
-const QUOTA_KEY = "sec_scan_quota_v1";
+const QUOTA_KEY = "sec_scan_quota_v4";
 const MAX_HISTORY = 10;
+const PRESET_TARGETS = ["cloudflare.com", "github.com", "stripe.com"];
 
 const DEFAULT_PIPELINE_STEPS = [
-  { id: "dns_ssrf", label: "RESOLVING TARGET & VERIFYING NETWORK BOUNDARY", status: "waiting" },
-  { id: "transport", label: "CHECKING HTTPS REDIRECTS & TLS CERTIFICATE", status: "waiting" },
-  { id: "headers", label: "ANALYZING HEADERS, CORS, COOKIES & FINGERPRINT", status: "waiting" },
-  { id: "content", label: "INSPECTING HTML MIXED CONTENT, SRI & TECH STACK", status: "waiting" },
-  { id: "exposure", label: "PROBING SECURITY.TXT, WELL-KNOWN & DOTFILES", status: "waiting" },
-  { id: "email", label: "VERIFYING MX, SPF, DMARC, DKIM & MTA-STS", status: "waiting" },
-  { id: "dns_sec", label: "INSPECTING DNSSEC, CAA, TAKEOVER & CT LOGS", status: "waiting" },
+  { id: "dns_ssrf", label: "RESOLVING TARGET & VERIFYING NETWORK BOUNDARY", status: "waiting", latencyMs: null },
+  { id: "transport", label: "CHECKING HTTPS, TLS 1.3 PQC & HTTP/3 ALT-SVC", status: "waiting", latencyMs: null },
+  { id: "headers", label: "ANALYZING HEADERS, CORS, COOKIES & FINGERPRINT", status: "waiting", latencyMs: null },
+  { id: "content", label: "INSPECTING HTML, SUPPLY CHAIN & JS BUNDLE SECRETS", status: "waiting", latencyMs: null },
+  { id: "exposure", label: "PROBING SECURITY.TXT, API SPECS & DOTFILES", status: "waiting", latencyMs: null },
+  { id: "email", label: "VERIFYING MX, SPF, DMARC, DKIM & SPOOFING MATRIX", status: "waiting", latencyMs: null },
+  { id: "dns_sec", label: "INSPECTING DNSSEC, CAA, TAKEOVER, ASN & CT LOGS", status: "waiting", latencyMs: null },
 ];
 
 const CATEGORY_TABS = [
@@ -76,7 +88,7 @@ function saveToHistory(result) {
 }
 
 function loadQuota() {
-  const fallback = { remaining: 8, limit: 8, resetAt: null };
+  const fallback = { remaining: 5, limit: 5, resetAt: null };
   try {
     const raw = localStorage.getItem(QUOTA_KEY);
     if (!raw) return fallback;
@@ -103,6 +115,14 @@ function saveQuota(quota) {
   }
 }
 
+function formatResetTooltip(resetAt) {
+  if (!resetAt) return "Rolling 24h uncached scan quota (cached scans are free)";
+  const diffSec = Math.max(0, Math.floor(resetAt - Date.now() / 1000));
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  return `Quota resets in ~${hrs}h ${mins}m (cached scans do not consume quota)`;
+}
+
 function App() {
   const initialSharedDomain = getInitialSharedDomain();
   const [domain, setDomain] = useState(initialSharedDomain);
@@ -118,19 +138,40 @@ function App() {
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
+  const [activeTab, setActiveTab] = useState("findings");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
+  const [complianceFilter, setComplianceFilter] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedTelemetry, setExpandedTelemetry] = useState({});
   const [activeStackTab, setActiveStackTab] = useState({});
   const [copiedId, setCopiedId] = useState(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedHash, setCopiedHash] = useState(false);
 
   const [history, setHistory] = useState(() => loadHistory());
   const [compareSelection, setCompareSelection] = useState([]);
   const [compareMode, setCompareMode] = useState(false);
 
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [badgeModalOpen, setBadgeModalOpen] = useState(false);
+  const [ciModalOpen, setCiModalOpen] = useState(false);
+  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
+
   const abortControllerRef = useRef(null);
+  const scanStartRef = useRef(0);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // Silent cold-start /health wake-up ping
   useEffect(() => {
@@ -193,8 +234,10 @@ function App() {
     setEngineStatus("online");
     setRateLimitBanner(null);
     setCompareMode(false);
+    setActiveTab("findings");
     setCategoryFilter("all");
     setSeverityFilter("all");
+    setComplianceFilter(null);
     setSearchQuery("");
     setExpandedTelemetry({});
     syncUrlDomain(data.domain);
@@ -302,12 +345,20 @@ function App() {
 
       if (eventType === "init" && Array.isArray(payload.steps)) {
         setPipelineSteps(
-          payload.steps.map((s) => ({ ...s, status: "waiting" }))
+          payload.steps.map((s) => ({ ...s, status: "waiting", latencyMs: null }))
         );
       } else if (eventType === "step") {
+        const elapsed = Math.round(performance.now() - scanStartRef.current);
         setPipelineSteps((prev) =>
           prev.map((step) =>
-            step.id === payload.id ? { ...step, status: payload.status } : step
+            step.id === payload.id
+              ? {
+                  ...step,
+                  status: payload.status,
+                  latencyMs:
+                    payload.status === "completed" ? elapsed : step.latencyMs,
+                }
+              : step
           )
         );
       } else if (eventType === "complete") {
@@ -359,6 +410,7 @@ function App() {
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    scanStartRef.current = performance.now();
 
     const tokenForRun = turnstileToken;
     setLoading(true);
@@ -367,7 +419,11 @@ function App() {
     setScanResult(null);
     setCompareMode(false);
     setPipelineSteps(
-      DEFAULT_PIPELINE_STEPS.map((s) => ({ ...s, status: "waiting" }))
+      DEFAULT_PIPELINE_STEPS.map((s) => ({
+        ...s,
+        status: "waiting",
+        latencyMs: null,
+      }))
     );
 
     try {
@@ -470,6 +526,18 @@ function App() {
     }
   };
 
+  const copySignatureHash = async () => {
+    const hash = scanResult?.verification?.payload_sha256;
+    if (!hash) return;
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopiedHash(true);
+      setTimeout(() => setCopiedHash(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
   const toggleCompareDomain = (item) => {
     setCompareSelection((prev) => {
       const exists = prev.some((p) => p.domain === item.domain);
@@ -500,12 +568,21 @@ function App() {
   const filteredFindings = useMemo(() => {
     if (!scanResult?.findings) return [];
     const q = searchQuery.trim().toLowerCase();
+    const fwControls = complianceFilter
+      ? scanResult.compliance_summary?.[complianceFilter]?.controls || []
+      : [];
     return scanResult.findings.filter((f) => {
       if (categoryFilter !== "all" && f.category !== categoryFilter) {
         return false;
       }
       if (severityFilter !== "all" && f.severity !== severityFilter) {
         return false;
+      }
+      if (fwControls.length) {
+        const fControls = f.compliance || [];
+        if (!fControls.some((c) => fwControls.includes(c))) {
+          return false;
+        }
       }
       if (q) {
         const hay = `${f.title} ${f.summary} ${
@@ -515,7 +592,7 @@ function App() {
       }
       return true;
     });
-  }, [scanResult, categoryFilter, severityFilter, searchQuery]);
+  }, [scanResult, categoryFilter, severityFilter, complianceFilter, searchQuery]);
 
   const executiveSummary = useMemo(
     () => buildExecutiveSummary(scanResult),
@@ -531,12 +608,14 @@ function App() {
     redirectWaterfall.length > 0 &&
     (categoryFilter === "all" || categoryFilter === "transport");
 
+  const attackChainsCount = scanResult?.attack_chains?.length || 0;
+
   return (
     <div className="app">
       <div className="grid-background"></div>
       <div className="noise"></div>
 
-      {/* NAVBAR */}
+      {/* TOP TELEMETRY RAIL */}
       <header className="navbar">
         <div className="nav-inner">
           <div
@@ -552,15 +631,24 @@ function App() {
 
             <div>
               <div className="logo">
-                SEC<span>//</span>SCAN
+                SEC<span>//</span>SCAN <small className="ver-tag">v4.0</small>
               </div>
               <div className="logo-subtitle">
-                SECURITY ASSESSMENT PLATFORM
+                CYBER-DIAGNOSTIC COMMAND CENTER
               </div>
             </div>
           </div>
 
           <div className="header-telemetry">
+            <button
+              type="button"
+              className="telemetry-pill cmd-trigger no-print"
+              onClick={() => setPaletteOpen(true)}
+              title="Open Command Palette (Ctrl+K / Cmd+K)"
+            >
+              <span>[ ⌘K ]</span>
+            </button>
+
             <div className={`telemetry-pill status-${engineStatus}`}>
               <span className="status-pulse"></span>
               <span>
@@ -573,22 +661,34 @@ function App() {
               </span>
             </div>
 
-            <div className="telemetry-pill quota-pill">
+            <div
+              className="telemetry-pill quota-pill"
+              title={formatResetTooltip(quota.resetAt)}
+            >
               <span>
                 QUOTA: {quota.remaining}/{quota.limit} SCANS LEFT
               </span>
             </div>
+
+            <button
+              type="button"
+              className="telemetry-pill cmd-trigger no-print"
+              onClick={() => setVerifyModalOpen(true)}
+              title="Verify Ed25519 Signed JSON Report"
+            >
+              <span>✓ VERIFY REPORT</span>
+            </button>
           </div>
         </div>
       </header>
 
       <main>
-        {/* HERO */}
+        {/* HERO COMMAND BAR */}
         {!scanResult && !loading && !compareMode && (
           <section className="hero">
             <div className="section-id">
               <span>[ 01 ]</span>
-              TARGET ANALYSIS
+              TARGET RECONNAISSANCE &amp; DIAGNOSTICS
             </div>
 
             <div className="hero-grid">
@@ -597,31 +697,31 @@ function App() {
 
                 <h1>
                   WEBSITE SECURITY
-                  <span>ASSESSMENT</span>
+                  <span>COMMAND CENTER</span>
                 </h1>
 
                 <p className="hero-description">
-                  Analyze your domain for publicly visible security
-                  misconfigurations—transport, CORS, cookies, DKIM/SPF/DMARC,
-                  DNS takeover vectors, CT logs, and dotfile exposure.
+                  Zero-TOCTOU passive diagnostics across TLS 1.3 PQC readiness,
+                  HTTP/3, CORS, email spoofing matrices, third-party supply-chain
+                  ASNs, JS bundle secrets, and Ed25519-signed audit proofs.
                 </p>
 
                 <div className="capabilities">
                   <div className="capability">
                     <span>01</span>
-                    TRANSPORT &amp; TLS HARDENING
+                    TRANSPORT, PQC &amp; HTTP/3
                   </div>
                   <div className="capability">
                     <span>02</span>
-                    BROWSER DEFENSE &amp; CORS
+                    ATTACK-CHAIN CORRELATION
                   </div>
                   <div className="capability">
                     <span>03</span>
-                    SPF, DMARC, DKIM &amp; MTA-STS
+                    SUPPLY-CHAIN BLAST RADIUS
                   </div>
                   <div className="capability">
                     <span>04</span>
-                    CT LOGS, TAKEOVER &amp; EXPOSURE
+                    ED25519 SIGNED AUDIT PROOFS
                   </div>
                 </div>
               </div>
@@ -635,7 +735,7 @@ function App() {
 
                 <div className="panel-header">
                   <span>TARGET CONFIGURATION</span>
-                  <span className="panel-id">SYS-02</span>
+                  <span className="panel-id">SYS-04</span>
                 </div>
 
                 <form onSubmit={handleScan}>
@@ -649,6 +749,20 @@ function App() {
                       value={domain}
                       onChange={(event) => setDomain(event.target.value)}
                     />
+                  </div>
+
+                  <div className="preset-row">
+                    <span>QUICK PRESETS:</span>
+                    {PRESET_TARGETS.map((preset) => (
+                      <button
+                        type="button"
+                        key={preset}
+                        className="preset-chip"
+                        onClick={() => setDomain(preset)}
+                      >
+                        {preset}
+                      </button>
+                    ))}
                   </div>
 
                   <TurnstileWidget
@@ -695,7 +809,7 @@ function App() {
                 )}
 
                 <div className="panel-footer">
-                  <span>SSRF-GUARDED // IP-PINNED</span>
+                  <span>SOCKET-PINNED SSRF GUARD</span>
                   <span>PASSIVE PUBLIC DATA ONLY</span>
                 </div>
               </div>
@@ -776,21 +890,21 @@ function App() {
             <div className="hero-footer">
               <div>
                 <span className="footer-marker">●</span>
-                NO CREDENTIALS REQUIRED
+                ZERO-TOCTOU IP PINNING
               </div>
               <div>
                 <span className="footer-marker">●</span>
-                LIVE SSE DIAGNOSTICS
+                LIVE SSE TELEMETRY STREAM
               </div>
               <div>
                 <span className="footer-marker">●</span>
-                MULTI-STACK REMEDIATION PRESETS
+                ED25519 CRYPTOGRAPHIC PROOFS
               </div>
             </div>
           </section>
         )}
 
-        {/* LOADING */}
+        {/* LOADING TERMINAL DRAWER */}
         {loading && (
           <section className="loading-section">
             <div className="scan-console">
@@ -836,7 +950,9 @@ function App() {
 
                       <span className="step-status">
                         {isCompleted
-                          ? "COMPLETE"
+                          ? step.latencyMs != null
+                            ? `${step.latencyMs}ms`
+                            : "COMPLETE"
                           : isActive
                           ? "SCANNING"
                           : "WAITING"}
@@ -869,112 +985,17 @@ function App() {
 
         {/* COMPARE MODE */}
         {compareMode && compareSelection.length === 2 && (
-          <section className="results">
-            <div className="results-top">
-              <div>
-                <div className="section-id">
-                  <span>[ CMP ]</span>
-                  SIDE-BY-SIDE COMPARISON
-                </div>
-                <h2>
-                  DOMAIN <span>DELTA</span>
-                </h2>
-              </div>
-
-              <button
-                className="new-scan-button"
-                onClick={() => setCompareMode(false)}
-              >
-                ← BACK TO TARGETS
-              </button>
-            </div>
-
-            <div className="compare-grid">
-              {compareSelection.map((item) => {
-                const grade = getLetterGrade(item.score);
-                return (
-                  <div className="tactical-panel" key={item.domain}>
-                    <div className="panel-header">
-                      <span>{item.domain.toUpperCase()}</span>
-                      <span className="panel-id">
-                        {item.meta?.tls_version || "TLS"}
-                      </span>
-                    </div>
-
-                    <div
-                      className="score-display score-with-grade"
-                      style={{ padding: "12px 0 20px" }}
-                    >
-                      <div>
-                        <div className="score-number">
-                          {item.score}
-                          <span>/100</span>
-                        </div>
-                        <div className="score-status">
-                          <span className="status-square"></span>
-                          {getScoreStatus(item.score)}
-                        </div>
-                      </div>
-                      <div className={`grade-badge ${getGradeTone(grade)}`}>
-                        {grade}
-                      </div>
-                    </div>
-
-                    <div className="compare-metrics">
-                      <div>
-                        <span>CRITICAL</span>
-                        <strong className="crit-txt">
-                          {item.summary?.critical ?? 0}
-                        </strong>
-                      </div>
-                      <div>
-                        <span>WARNINGS</span>
-                        <strong className="warn-txt">
-                          {item.summary?.warnings ?? 0}
-                        </strong>
-                      </div>
-                      <div>
-                        <span>SECURE</span>
-                        <strong className="pass-txt">
-                          {item.summary?.passed ?? 0}
-                        </strong>
-                      </div>
-                    </div>
-
-                    {item.categories && (
-                      <div className="compare-categories">
-                        {Object.entries(item.categories).map(([key, cat]) => (
-                          <div className="compare-cat-row" key={key}>
-                            <span>{cat.label}</span>
-                            <span>
-                              {cat.score !== null
-                                ? `${cat.score}%`
-                                : `${cat.passed} PASS`}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      className="action-btn"
-                      style={{ marginTop: 18, width: "100%" }}
-                      onClick={() => finalizeResult(item)}
-                    >
-                      OPEN FULL REPORT →
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+          <CompareView
+            items={compareSelection}
+            onBack={() => setCompareMode(false)}
+            onOpenReport={(item) => finalizeResult(item)}
+          />
         )}
 
         {/* RESULTS */}
         {scanResult && !loading && !compareMode && (
           <section className="results">
-            {/* RESULTS HEADER */}
+            {/* RESULTS HEADER & ACTION BAR */}
             <div className="results-top">
               <div>
                 <div className="section-id">
@@ -1006,6 +1027,27 @@ function App() {
                     ↻ RESCAN
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="action-btn"
+                  onClick={() => setBadgeModalOpen(true)}
+                >
+                  &lt;/&gt; BADGE
+                </button>
+                <button
+                  type="button"
+                  className="action-btn"
+                  onClick={() => setCiModalOpen(true)}
+                >
+                  ⚙ CI/CD GATE
+                </button>
+                <button
+                  type="button"
+                  className="action-btn"
+                  onClick={() => downloadHardeningPack(scanResult)}
+                >
+                  ⬇ HARDENING PACK
+                </button>
                 <button
                   type="button"
                   className="action-btn"
@@ -1052,56 +1094,56 @@ function App() {
               </div>
             )}
 
-            {/* TARGET TELEMETRY BAR */}
-            {scanResult.meta && (
-              <div className="telemetry-bar">
-                <div className="telemetry-chip">
-                  <span>IPV4</span>
-                  <strong>
-                    {scanResult.meta.ipv4?.slice(0, 2).join(", ") || "N/A"}
-                  </strong>
-                </div>
-                <div className="telemetry-chip">
-                  <span>TLS</span>
-                  <strong>{scanResult.meta.tls_version || "N/A"}</strong>
-                </div>
-                <div className="telemetry-chip">
-                  <span>EDGE / STACK</span>
-                  <strong>
-                    {[
-                      ...(scanResult.meta.cdn_waf || []),
-                      ...(scanResult.meta.frameworks || []),
-                    ].join(", ") || "NONE DETECTED"}
-                  </strong>
-                </div>
-                <div className="telemetry-chip">
-                  <span>REGISTRAR</span>
-                  <strong>{scanResult.meta.registrar || "UNAVAILABLE"}</strong>
-                </div>
-                <div className="telemetry-chip">
-                  <span>DOMAIN EXPIRY</span>
-                  <strong>
-                    {scanResult.meta.domain_days_until_expiry != null
-                      ? `${scanResult.meta.domain_days_until_expiry} DAYS`
-                      : "N/A"}
-                  </strong>
-                </div>
+            {scanResult.drift?.new_regressions?.length > 0 && (
+              <div className="regression-banner">
+                <strong>
+                  REGRESSION ALERT // {scanResult.drift.new_regressions.length} NEW
+                  ISSUE(S) SINCE LAST SCAN
+                </strong>
+                <span>
+                  New regressions:{" "}
+                  {scanResult.drift.new_regressions.join(", ").toUpperCase()}
+                  {scanResult.drift.resolved_findings?.length > 0
+                    ? ` · Resolved: ${scanResult.drift.resolved_findings
+                        .join(", ")
+                        .toUpperCase()}`
+                    : ""}
+                </span>
               </div>
             )}
 
-            {/* SCORE AREA */}
-            <div className="score-grid">
-              <div className="tactical-panel score-panel">
+            {/* 3-COLUMN BENTO EXECUTIVE POSTURE DASHBOARD */}
+            <div className="bento-grid">
+              {/* CARD A: SCORE, GRADE & DRIFT */}
+              <div className="tactical-panel bento-card">
                 <div className="panel-header">
-                  <span>SECURITY SCORE</span>
+                  <span>SCORE, GRADE &amp; DRIFT</span>
                   <span className="panel-id">SCORE-01</span>
                 </div>
 
                 <div className="score-display score-with-grade">
                   <div>
-                    <div className="score-number">
-                      {scanResult.score}
-                      <span>/100</span>
+                    <div className="score-number-row">
+                      <div className="score-number">
+                        {scanResult.score}
+                        <span>/100</span>
+                      </div>
+
+                      {scanResult.drift?.previous_score !== null &&
+                        scanResult.drift?.previous_score !== undefined && (
+                          <span
+                            className={`delta-badge ${
+                              scanResult.drift.score_delta >= 0
+                                ? "delta-up"
+                                : "delta-down"
+                            }`}
+                          >
+                            {scanResult.drift.score_delta >= 0
+                              ? `+${scanResult.drift.score_delta}`
+                              : scanResult.drift.score_delta}{" "}
+                            PTS
+                          </span>
+                        )}
                     </div>
 
                     <div className="score-status">
@@ -1110,15 +1152,18 @@ function App() {
                     </div>
                   </div>
 
-                  {(() => {
-                    const grade = getLetterGrade(scanResult.score);
-                    return (
-                      <div className={`grade-badge ${getGradeTone(grade)}`}>
-                        <span>GRADE</span>
-                        <strong>{grade}</strong>
-                      </div>
-                    );
-                  })()}
+                  <div className="grade-spark-col">
+                    {(() => {
+                      const grade = getLetterGrade(scanResult.score);
+                      return (
+                        <div className={`grade-badge ${getGradeTone(grade)}`}>
+                          <span>GRADE</span>
+                          <strong>{grade}</strong>
+                        </div>
+                      );
+                    })()}
+                    <DriftSparkline sparkline={scanResult.drift?.sparkline} />
+                  </div>
                 </div>
 
                 <div className="score-meter">
@@ -1128,7 +1173,6 @@ function App() {
                       style={{ width: `${scanResult.score}%` }}
                     ></div>
                   </div>
-
                   <div className="meter-labels">
                     <span>0</span>
                     <span>25</span>
@@ -1140,319 +1184,487 @@ function App() {
 
                 {executiveSummary && (
                   <div className="executive-summary">
-                    <span className="data-label">EXECUTIVE POSTURE SUMMARY</span>
+                    <span className="data-label">EXECUTIVE SUMMARY</span>
                     <p>{executiveSummary}</p>
                   </div>
                 )}
               </div>
 
-              {/* SUMMARY */}
-              <div className="tactical-panel summary-panel">
+              {/* CARD B: INFRASTRUCTURE & CRYPTO POSTURE */}
+              <div className="tactical-panel bento-card">
                 <div className="panel-header">
-                  <span>THREAT SUMMARY</span>
-                  <span className="panel-id">SUM-01</span>
+                  <span>INFRASTRUCTURE &amp; CRYPTO</span>
+                  <span className="panel-id">INFRA-02</span>
                 </div>
 
-                <div className="summary-grid four-col">
-                  <div className="summary-item critical-item">
+                <div className="infra-rows">
+                  <div className="infra-row">
+                    <span>ORIGIN IP</span>
+                    <strong>
+                      {scanResult.meta?.ipv4?.[0] ||
+                        scanResult.meta?.ipv6?.[0] ||
+                        "N/A"}
+                    </strong>
+                  </div>
+                  <div className="infra-row">
+                    <span>ASN / PROVIDER</span>
+                    <strong>
+                      {scanResult.meta?.asn
+                        ? `AS${scanResult.meta.asn} · ${
+                            scanResult.meta.asn_org || "Unknown"
+                          }`
+                        : "UNAVAILABLE"}
+                    </strong>
+                  </div>
+                  <div className="infra-row">
+                    <span>EDGE / STACK</span>
+                    <strong>
+                      {[
+                        ...(scanResult.meta?.cdn_waf || []),
+                        ...(scanResult.meta?.frameworks || []),
+                      ].join(", ") || "DIRECT ORIGIN"}
+                    </strong>
+                  </div>
+                  <div className="infra-row">
+                    <span>TLS / EXPIRY</span>
+                    <strong>
+                      {scanResult.meta?.tls_version || "N/A"}
+                      {scanResult.meta?.domain_days_until_expiry != null
+                        ? ` · REG ${scanResult.meta.domain_days_until_expiry}D`
+                        : ""}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="crypto-pills">
+                  <span
+                    className={`crypto-pill ${
+                      scanResult.meta?.pqc_ready ? "pill-ok" : "pill-muted"
+                    }`}
+                  >
+                    {scanResult.meta?.pqc_ready
+                      ? `PQC READY (${scanResult.meta.pqc_group || "MLKEM"})`
+                      : "CLASSICAL ONLY"}
+                  </span>
+
+                  <span
+                    className={`crypto-pill ${
+                      scanResult.meta?.http3_supported ? "pill-ok" : "pill-muted"
+                    }`}
+                  >
+                    {scanResult.meta?.http3_supported ? "HTTP/3 QUIC" : "HTTP/2"}
+                  </span>
+
+                  {scanResult.verification?.payload_sha256 && (
+                    <button
+                      type="button"
+                      className="crypto-pill pill-ok clickable"
+                      onClick={copySignatureHash}
+                      title={`Ed25519 SHA-256: ${scanResult.verification.payload_sha256}`}
+                    >
+                      {copiedHash ? "HASH COPIED ✓" : "SIGNED PROOF ✓"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* CARD C: THREAT COUNTERS & COMPLIANCE READINESS */}
+              <div className="tactical-panel bento-card">
+                <div className="panel-header">
+                  <span>THREATS &amp; COMPLIANCE</span>
+                  <span className="panel-id">COMP-03</span>
+                </div>
+
+                <div className="bento-counters">
+                  <div className="bento-counter critical-item">
                     <span className="summary-number">
                       {String(scanResult.summary.critical).padStart(2, "0")}
                     </span>
                     <span className="summary-label">CRITICAL</span>
                   </div>
-
-                  <div className="summary-item warning-item">
+                  <div className="bento-counter warning-item">
                     <span className="summary-number">
                       {String(scanResult.summary.warnings).padStart(2, "0")}
                     </span>
                     <span className="summary-label">WARNINGS</span>
                   </div>
-
-                  <div className="summary-item passed-item">
+                  <div className="bento-counter passed-item">
                     <span className="summary-number">
                       {String(scanResult.summary.passed).padStart(2, "0")}
                     </span>
                     <span className="summary-label">SECURE</span>
                   </div>
-
-                  <div className="summary-item muted-item">
+                  <div className="bento-counter muted-item">
                     <span className="summary-number">
                       {String(scanResult.summary.not_checked ?? 0).padStart(
                         2,
                         "0"
                       )}
                     </span>
-                    <span className="summary-label">UNCHECKED</span>
+                    <span className="summary-label">INFO</span>
                   </div>
                 </div>
-              </div>
-            </div>
 
-            {/* CATEGORY BREAKDOWN */}
-            {scanResult.categories && (
-              <div className="category-grid">
-                {Object.entries(scanResult.categories).map(([key, cat]) => (
-                  <button
-                    type="button"
-                    key={key}
-                    className={`category-card ${
-                      categoryFilter === key ? "active" : ""
-                    }`}
-                    onClick={() =>
-                      setCategoryFilter((prev) => (prev === key ? "all" : key))
-                    }
-                  >
-                    <div className="cat-top">
-                      <span>{cat.label}</span>
-                      <strong>
-                        {cat.score !== null ? `${cat.score}%` : "INFO"}
-                      </strong>
-                    </div>
-                    <div className="cat-bar">
-                      <div
-                        className="cat-bar-fill"
-                        style={{
-                          width: `${cat.score !== null ? cat.score : 100}%`,
-                        }}
-                      ></div>
-                    </div>
-                    <div className="cat-counts">
-                      <span>{cat.critical} CRIT</span>
-                      <span>{cat.warnings} WARN</span>
-                      <span>{cat.passed} PASS</span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* VISUAL REDIRECT WATERFALL */}
-            {showWaterfall && (
-              <div className="waterfall-panel">
-                <div className="panel-header" style={{ marginBottom: 14, paddingBottom: 12 }}>
-                  <span>TRANSPORT REDIRECT WATERFALL</span>
-                  <span className="panel-id">HTTP → HTTPS</span>
-                </div>
-
-                <div className="waterfall-chain">
-                  {redirectWaterfall.map((hop, idx) => (
-                    <div className="waterfall-step" key={`${hop.url}-${idx}`}>
-                      <div className={`waterfall-node ${hop.tone}`}>
-                        <span className="hop-url">{hop.url}</span>
-                        <span className={`hop-badge ${hop.tone}`}>
-                          [{hop.statusCode}
-                          {hop.latencyMs !== null ? ` • ${hop.latencyMs}ms` : ""}]
-                        </span>
-                      </div>
-                      {idx < redirectWaterfall.length - 1 && (
-                        <span className="waterfall-arrow">➔</span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* FINDINGS HEADER */}
-            <div className="findings-section-header">
-              <div>
-                <div className="section-id">
-                  <span>[ 03 ]</span>
-                  ANALYSIS RESULTS
-                </div>
-                <h2>SECURITY FINDINGS</h2>
-              </div>
-
-              <div className="findings-count">
-                <span>{String(filteredFindings.length).padStart(2, "0")}</span>
-                DISPLAYED / {scanResult.findings.length} TOTAL
-              </div>
-            </div>
-
-            {/* FILTER BAR */}
-            <div className="filter-bar no-print">
-              <div className="filter-pills">
-                {CATEGORY_TABS.map((tab) => (
-                  <button
-                    type="button"
-                    key={tab.id}
-                    className={`filter-pill ${
-                      categoryFilter === tab.id ? "active" : ""
-                    }`}
-                    onClick={() => setCategoryFilter(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="filter-right">
-                <div className="filter-pills">
-                  {SEVERITY_FILTERS.map((sev) => (
-                    <button
-                      type="button"
-                      key={sev.id}
-                      className={`filter-pill sev-${sev.id} ${
-                        severityFilter === sev.id ? "active" : ""
-                      }`}
-                      onClick={() => setSeverityFilter(sev.id)}
-                    >
-                      {sev.label}
-                    </button>
-                  ))}
-                </div>
-
-                <input
-                  type="text"
-                  className="filter-search"
-                  placeholder="FILTER FINDINGS..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                <ComplianceStrip
+                  complianceSummary={scanResult.compliance_summary}
+                  activeFramework={complianceFilter}
+                  onSelectFramework={(fw) => {
+                    setComplianceFilter(fw);
+                    setActiveTab("findings");
+                  }}
                 />
               </div>
             </div>
 
-            {/* FINDINGS */}
-            <div className="findings-list">
-              {filteredFindings.length === 0 && (
-                <div className="empty-filter-state">
-                  NO FINDINGS MATCH CURRENT FILTER CRITERIA.
-                </div>
+            {/* SEGMENTED VIEW SWITCHER */}
+            <div className="view-switcher no-print">
+              <button
+                type="button"
+                className={`switch-tab ${activeTab === "findings" ? "active" : ""}`}
+                onClick={() => setActiveTab("findings")}
+              >
+                [ FINDINGS ({scanResult.findings.length}) ]
+              </button>
+              <button
+                type="button"
+                className={`switch-tab ${activeTab === "chains" ? "active" : ""}`}
+                onClick={() => setActiveTab("chains")}
+              >
+                [ ATTACK CHAINS ({attackChainsCount}) ]
+              </button>
+              <button
+                type="button"
+                className={`switch-tab ${activeTab === "topology" ? "active" : ""}`}
+                onClick={() => setActiveTab("topology")}
+              >
+                [ TOPOLOGY &amp; SUPPLY CHAIN ]
+              </button>
+              {history.length >= 2 && (
+                <button
+                  type="button"
+                  className="switch-tab"
+                  onClick={() => {
+                    const second =
+                      history.find((h) => h.domain !== scanResult.domain) ||
+                      history[1];
+                    setCompareSelection([scanResult, second]);
+                    setCompareMode(true);
+                  }}
+                >
+                  [ COMPARE DIFF ]
+                </button>
               )}
+            </div>
 
-              {filteredFindings.map((finding, index) => {
-                const fKey = `${finding.id || finding.title}-${index}`;
-                const isExpanded = !!expandedTelemetry[fKey];
-                const presets = getRemediationPresets(finding);
-                const selectedStackId =
-                  activeStackTab[fKey] || presets[0]?.id || "default";
-                const activePreset =
-                  presets.find((p) => p.id === selectedStackId) || presets[0];
-                const telemetryObj = finding.raw_telemetry || finding.evidence;
+            {/* TAB 2: COMPOUND ATTACK CHAINS */}
+            {activeTab === "chains" && (
+              <AttackChainsView
+                chains={scanResult.attack_chains}
+                findings={scanResult.findings}
+                onJumpToFinding={(fid) => {
+                  setActiveTab("findings");
+                  setCategoryFilter("all");
+                  setSeverityFilter("all");
+                  setComplianceFilter(null);
+                  setSearchQuery(fid);
+                }}
+              />
+            )}
 
-                return (
-                  <article
-                    className={`finding-card ${finding.severity}`}
-                    key={fKey}
-                  >
-                    <div className="finding-index">
-                      {String(index + 1).padStart(2, "0")}
+            {/* TAB 3: ATTACK SURFACE TOPOLOGY & SUPPLY CHAIN */}
+            {activeTab === "topology" && (
+              <div>
+                <AttackSurfaceMap scanResult={scanResult} defaultOpen={true} />
+                <SupplyChainPanel supplyChain={scanResult.supply_chain} />
+              </div>
+            )}
+
+            {/* TAB 1: FINDINGS EXPLORER */}
+            {activeTab === "findings" && (
+              <>
+                {scanResult.categories && (
+                  <div className="category-grid" style={{ marginTop: 0 }}>
+                    {Object.entries(scanResult.categories).map(([key, cat]) => (
+                      <button
+                        type="button"
+                        key={key}
+                        className={`category-card ${
+                          categoryFilter === key ? "active" : ""
+                        }`}
+                        onClick={() =>
+                          setCategoryFilter((prev) =>
+                            prev === key ? "all" : key
+                          )
+                        }
+                      >
+                        <div className="cat-top">
+                          <span>{cat.label}</span>
+                          <strong>
+                            {cat.score !== null ? `${cat.score}%` : "INFO"}
+                          </strong>
+                        </div>
+                        <div className="cat-bar">
+                          <div
+                            className="cat-bar-fill"
+                            style={{
+                              width: `${cat.score !== null ? cat.score : 100}%`,
+                            }}
+                          ></div>
+                        </div>
+                        <div className="cat-counts">
+                          <span>{cat.critical} CRIT</span>
+                          <span>{cat.warnings} WARN</span>
+                          <span>{cat.passed} PASS</span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {showWaterfall && (
+                  <div className="waterfall-panel">
+                    <div
+                      className="panel-header"
+                      style={{ marginBottom: 14, paddingBottom: 12 }}
+                    >
+                      <span>TRANSPORT REDIRECT WATERFALL</span>
+                      <span className="panel-id">HTTP → HTTPS</span>
                     </div>
 
-                    <div className="finding-main">
-                      <div className="finding-top">
-                        <div className="finding-title">
-                          <span
-                            className={`severity-symbol ${finding.severity}`}
-                          >
-                            {getSeveritySymbol(finding.severity)}
-                          </span>
-
-                          <div>
-                            <h3>{finding.title}</h3>
-                            <span className="finding-code">
-                              {(finding.category || "security")
-                                .replace("_", " ")
-                                .toUpperCase()}{" "}
-                              // {(finding.id || "CHECK").toUpperCase()}
+                    <div className="waterfall-chain">
+                      {redirectWaterfall.map((hop, idx) => (
+                        <div
+                          className="waterfall-step"
+                          key={`${hop.url}-${idx}`}
+                        >
+                          <div className={`waterfall-node ${hop.tone}`}>
+                            <span className="hop-url">{hop.url}</span>
+                            <span className={`hop-badge ${hop.tone}`}>
+                              [{hop.statusCode}
+                              {hop.latencyMs !== null
+                                ? ` • ${hop.latencyMs}ms`
+                                : ""}
+                              ]
                             </span>
                           </div>
+                          {idx < redirectWaterfall.length - 1 && (
+                            <span className="waterfall-arrow">➔</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="findings-section-header">
+                  <div>
+                    <div className="section-id">
+                      <span>[ 03 ]</span>
+                      ANALYSIS RESULTS
+                    </div>
+                    <h2>SECURITY FINDINGS</h2>
+                  </div>
+
+                  <div className="findings-count">
+                    <span>
+                      {String(filteredFindings.length).padStart(2, "0")}
+                    </span>
+                    DISPLAYED / {scanResult.findings.length} TOTAL
+                  </div>
+                </div>
+
+                {/* FILTER BAR */}
+                <div className="filter-bar no-print">
+                  <div className="filter-pills">
+                    {CATEGORY_TABS.map((tab) => (
+                      <button
+                        type="button"
+                        key={tab.id}
+                        className={`filter-pill ${
+                          categoryFilter === tab.id ? "active" : ""
+                        }`}
+                        onClick={() => setCategoryFilter(tab.id)}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="filter-right">
+                    <div className="filter-pills">
+                      {SEVERITY_FILTERS.map((sev) => (
+                        <button
+                          type="button"
+                          key={sev.id}
+                          className={`filter-pill sev-${sev.id} ${
+                            severityFilter === sev.id ? "active" : ""
+                          }`}
+                          onClick={() => setSeverityFilter(sev.id)}
+                        >
+                          {sev.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <input
+                      type="text"
+                      className="filter-search"
+                      placeholder="FILTER FINDINGS..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                {/* FINDINGS */}
+                <div className="findings-list">
+                  {filteredFindings.length === 0 && (
+                    <div className="empty-filter-state">
+                      NO FINDINGS MATCH CURRENT FILTER CRITERIA.
+                    </div>
+                  )}
+
+                  {filteredFindings.map((finding, index) => {
+                    const fKey = `${finding.id || finding.title}-${index}`;
+                    const isExpanded = !!expandedTelemetry[fKey];
+                    const presets = getRemediationPresets(finding);
+                    const selectedStackId =
+                      activeStackTab[fKey] || presets[0]?.id || "default";
+                    const activePreset =
+                      presets.find((p) => p.id === selectedStackId) || presets[0];
+                    const telemetryObj =
+                      finding.raw_telemetry || finding.evidence;
+
+                    return (
+                      <article
+                        className={`finding-card ${finding.severity}`}
+                        key={fKey}
+                      >
+                        <div className="finding-index">
+                          {String(index + 1).padStart(2, "0")}
                         </div>
 
-                        <div className={`severity-badge ${finding.severity}`}>
-                          <span></span>
-                          {getSeverityLabel(finding)}
-                        </div>
-                      </div>
+                        <div className="finding-main">
+                          <div className="finding-top">
+                            <div className="finding-title">
+                              <span
+                                className={`severity-symbol ${finding.severity}`}
+                              >
+                                {getSeveritySymbol(finding.severity)}
+                              </span>
 
-                      <div className="finding-summary-box">
-                        <span className="data-label">ANALYSIS</span>
-                        <p>{finding.summary}</p>
-                      </div>
+                              <div>
+                                <h3>{finding.title}</h3>
+                                <span className="finding-code">
+                                  {(finding.category || "security")
+                                    .replace("_", " ")
+                                    .toUpperCase()}{" "}
+                                  // {(finding.id || "CHECK").toUpperCase()}
+                                  {finding.compliance?.length
+                                    ? ` · ${finding.compliance.join(" · ")}`
+                                    : ""}
+                                </span>
+                              </div>
+                            </div>
 
-                      <div className="finding-details">
-                        <div className="detail-block">
-                          <div className="detail-header">
-                            <span>01</span>
-                            WHY IT MATTERS
+                            <div className={`severity-badge ${finding.severity}`}>
+                              <span></span>
+                              {getSeverityLabel(finding)}
+                            </div>
                           </div>
-                          <p>{finding.why_it_matters}</p>
-                        </div>
 
-                        <div className="detail-block recommendation">
-                          <div className="detail-header">
-                            <span>02</span>
-                            RECOMMENDED ACTION
+                          <div className="finding-summary-box">
+                            <span className="data-label">ANALYSIS</span>
+                            <p>{finding.summary}</p>
                           </div>
-                          <p>{finding.remediation || finding.recommendation}</p>
 
-                          {activePreset && (
-                            <div className="snippet-box">
-                              <div className="snippet-header">
-                                <div className="stack-tabs no-print">
-                                  {presets.map((preset) => (
+                          <div className="finding-details">
+                            <div className="detail-block">
+                              <div className="detail-header">
+                                <span>01</span>
+                                WHY IT MATTERS
+                              </div>
+                              <p>{finding.why_it_matters}</p>
+                            </div>
+
+                            <div className="detail-block recommendation">
+                              <div className="detail-header">
+                                <span>02</span>
+                                RECOMMENDED ACTION
+                              </div>
+                              <p>
+                                {finding.remediation || finding.recommendation}
+                              </p>
+
+                              {activePreset && (
+                                <div className="snippet-box">
+                                  <div className="snippet-header">
+                                    <div className="stack-tabs no-print">
+                                      {presets.map((preset) => (
+                                        <button
+                                          type="button"
+                                          key={preset.id}
+                                          className={`stack-tab ${
+                                            activePreset.id === preset.id
+                                              ? "active"
+                                              : ""
+                                          }`}
+                                          onClick={() =>
+                                            setActiveStackTab((prev) => ({
+                                              ...prev,
+                                              [fKey]: preset.id,
+                                            }))
+                                          }
+                                        >
+                                          {preset.label}
+                                        </button>
+                                      ))}
+                                    </div>
+
                                     <button
                                       type="button"
-                                      key={preset.id}
-                                      className={`stack-tab ${
-                                        activePreset.id === preset.id
-                                          ? "active"
-                                          : ""
-                                      }`}
+                                      className="copy-snippet-btn no-print"
                                       onClick={() =>
-                                        setActiveStackTab((prev) => ({
-                                          ...prev,
-                                          [fKey]: preset.id,
-                                        }))
+                                        copySnippet(fKey, activePreset.code)
                                       }
                                     >
-                                      {preset.label}
+                                      {copiedId === fKey ? "COPIED ✓" : "COPY"}
                                     </button>
-                                  ))}
+                                  </div>
+                                  <pre>
+                                    <code>{activePreset.code}</code>
+                                  </pre>
                                 </div>
+                              )}
+                            </div>
+                          </div>
 
-                                <button
-                                  type="button"
-                                  className="copy-snippet-btn no-print"
-                                  onClick={() =>
-                                    copySnippet(fKey, activePreset.code)
-                                  }
-                                >
-                                  {copiedId === fKey ? "COPIED ✓" : "COPY"}
-                                </button>
-                              </div>
-                              <pre>
-                                <code>{activePreset.code}</code>
-                              </pre>
+                          {telemetryObj && (
+                            <div className="telemetry-drawer">
+                              <button
+                                type="button"
+                                className="telemetry-toggle no-print"
+                                onClick={() => toggleTelemetry(fKey)}
+                              >
+                                {isExpanded
+                                  ? "[ - ] HIDE RAW TELEMETRY"
+                                  : "[ + ] VIEW RAW TELEMETRY"}
+                              </button>
+
+                              {isExpanded && (
+                                <pre className="telemetry-json">
+                                  {JSON.stringify(telemetryObj, null, 2)}
+                                </pre>
+                              )}
                             </div>
                           )}
                         </div>
-                      </div>
-
-                      {telemetryObj && (
-                        <div className="telemetry-drawer">
-                          <button
-                            type="button"
-                            className="telemetry-toggle no-print"
-                            onClick={() => toggleTelemetry(fKey)}
-                          >
-                            {isExpanded
-                              ? "[ - ] HIDE RAW TELEMETRY"
-                              : "[ + ] VIEW RAW TELEMETRY"}
-                          </button>
-
-                          {isExpanded && (
-                            <pre className="telemetry-json">
-                              {JSON.stringify(telemetryObj, null, 2)}
-                            </pre>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
+            )}
 
             {/* RESULTS FOOTER */}
             <div className="assessment-footer">
@@ -1460,7 +1672,7 @@ function App() {
               <div className="footer-line"></div>
               <span>{scanResult.findings.length} SECURITY CHECKS</span>
               <div className="footer-line"></div>
-              <span>SEC//SCAN v2.0</span>
+              <span>SEC//SCAN v4.0</span>
             </div>
           </section>
         )}
@@ -1471,9 +1683,66 @@ function App() {
         <div className="footer-content">
           <span>SEC//SCAN</span>
           <span>PASSIVE WEBSITE SECURITY ASSESSMENT</span>
-          <span>v2.0</span>
+          <span>v4.0</span>
         </div>
       </footer>
+
+      <CommandPalette
+        isOpen={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        history={history}
+        hasResult={Boolean(scanResult)}
+        onRunScan={(target) => {
+          setDomain(target);
+          if (TURNSTILE_SITE_KEY && !turnstileToken) {
+            setScanResult(null);
+            setCompareMode(false);
+            setError("COMPLETE TURNSTILE VERIFICATION TO SCAN");
+          } else {
+            runDomainScan(target, false);
+          }
+        }}
+        onSelectHistory={(item) => {
+          setDomain(item.domain);
+          finalizeResult(item);
+        }}
+        onNewScan={resetScan}
+        onOpenCompare={() => {
+          if (history.length >= 2) {
+            setCompareSelection([history[0], history[1]]);
+            setCompareMode(true);
+          }
+        }}
+        onFilterSeverity={(sev) => {
+          setActiveTab("findings");
+          setSeverityFilter(sev);
+        }}
+        onFilterCompliance={(fw) => {
+          setActiveTab("findings");
+          setComplianceFilter(fw);
+        }}
+        onSwitchTab={(tab) => setActiveTab(tab)}
+      />
+
+      <BadgeModal
+        isOpen={badgeModalOpen}
+        onClose={() => setBadgeModalOpen(false)}
+        domain={scanResult?.domain}
+        apiUrl={API_URL}
+      />
+
+      <CiGateModal
+        isOpen={ciModalOpen}
+        onClose={() => setCiModalOpen(false)}
+        domain={scanResult?.domain}
+        apiUrl={API_URL}
+      />
+
+      <VerifyReportModal
+        isOpen={verifyModalOpen}
+        onClose={() => setVerifyModalOpen(false)}
+        apiUrl={API_URL}
+      />
     </div>
   );
 }

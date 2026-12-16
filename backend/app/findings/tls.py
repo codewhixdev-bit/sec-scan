@@ -12,6 +12,8 @@ def interpret_tls(result: dict) -> dict:
         "san_count": result.get("san_count"),
         "sans": result.get("sans", []),
         "legacy_tls_supported": result.get("legacy_tls_supported", []),
+        "pqc_ready": bool(result.get("pqc_ready")),
+        "pqc_group": result.get("pqc_group"),
         "error": result.get("error"),
     }
 
@@ -83,14 +85,25 @@ def interpret_tls(result: dict) -> dict:
             "evidence": evidence,
         }
 
+    pqc_tag = (
+        f" · PQC ({result.get('pqc_group')})"
+        if result.get("pqc_ready") and result.get("pqc_group")
+        else ""
+    )
+
     return {
         "id": "tls",
         "category": "transport",
-        "title": f"TLS certificate & protocol are healthy ({tls_ver})",
+        "title": f"TLS certificate & protocol are healthy ({tls_ver}{pqc_tag})",
         "severity": "info",
         "summary": (
             f"Valid TLS certificate issued by {result.get('issuer_org') or 'trusted CA'}, "
-            f"negotiated {tls_ver} with {days_remaining} days remaining."
+            f"negotiated {tls_ver} with {days_remaining} days remaining"
+            + (
+                f", hybrid post-quantum KEM ({result.get('pqc_group')}) supported."
+                if result.get("pqc_ready")
+                else " (classical key exchange only)."
+            )
         ),
         "why_it_matters": (
             "Modern TLS (1.2/1.3) with a trusted certificate protects confidentiality "

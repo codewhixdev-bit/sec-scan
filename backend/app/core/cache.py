@@ -18,7 +18,7 @@ class ScanCache:
         self.ttl_seconds = ttl_seconds
 
     def _key(self, domain: str) -> str:
-        return f"scan:{domain}"
+        return f"cache:scan:{domain}"
 
     async def get(self, domain: str) -> dict[str, Any] | None:
         raw = await self.store.get(self._key(domain))

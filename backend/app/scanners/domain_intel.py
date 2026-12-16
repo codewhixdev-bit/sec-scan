@@ -190,3 +190,101 @@ async def check_domain_intel(
     finally:
         if owns_client:
             await client.aclose()
+
+
+def reverse_ipv4(ip_str: str) -> str | None:
+    parts = ip_str.strip().split(".")
+    if len(parts) != 4:
+        return None
+    return ".".join(reversed(parts))
+
+
+def parse_cymru_origin_txt(txt: str) -> dict | None:
+    """Parse '{ASN} | {BGP Prefix} | {CC} | {Registry} | {Allocated}' from Cymru origin TXT."""
+    fields = [f.strip() for f in txt.split("|")]
+    if len(fields) < 3 or not fields[0]:
+        return None
+    asn = fields[0].split()[0].lstrip("ASas")
+    if not asn.isdigit():
+        return None
+    return {
+        "asn": asn,
+        "bgp_prefix": fields[1] if len(fields) > 1 else None,
+        "country_code": fields[2] if len(fields) > 2 else None,
+        "registry": fields[3] if len(fields) > 3 else None,
+        "allocated": fields[4] if len(fields) > 4 else None,
+    }
+
+
+def parse_cymru_asn_txt(txt: str) -> str | None:
+    """Parse hosting organization name from '{ASN} | {CC} | {Registry} | {Date} | {AS Name}'."""
+    fields = [f.strip() for f in txt.split("|")]
+    if len(fields) >= 5 and fields[4]:
+        return fields[4]
+    return None
+
+
+async def check_asn_info(resolution: DomainResolution | None) -> dict:
+    """
+    Passive DNS TXT lookup against Team Cymru ({rev_ip}.origin.asn.cymru.com
+    and AS{asn}.asn.cymru.com) to resolve ASN, BGP prefix, country, and hosting org.
+    """
+    result = {
+        "check": "asn_intel",
+        "available": False,
+        "ip": None,
+        "asn": None,
+        "bgp_prefix": None,
+        "country_code": None,
+        "registry": None,
+        "org_name": None,
+        "error": None,
+    }
+
+    if not resolution or not resolution.ipv4:
+        result["error"] = "No IPv4 address available for ASN lookup"
+        return result
+
+    target_ip = resolution.ipv4[0]
+    rev = reverse_ipv4(target_ip)
+    if not rev:
+        result["error"] = f"Invalid IPv4 format: {target_ip}"
+        return result
+
+    result["ip"] = target_ip
+    resolver = dns.asyncresolver.Resolver()
+
+    try:
+        origin_ans = await resolver.resolve(f"{rev}.origin.asn.cymru.com", "TXT", lifetime=4)
+        origin_txt = ""
+        for ans in origin_ans:
+            origin_txt = b"".join(ans.strings).decode("utf-8", errors="replace")
+            break
+
+        parsed_origin = parse_cymru_origin_txt(origin_txt)
+        if not parsed_origin:
+            result["error"] = "Could not parse Cymru origin TXT response"
+            return result
+
+        result["available"] = True
+        result["asn"] = parsed_origin["asn"]
+        result["bgp_prefix"] = parsed_origin["bgp_prefix"]
+        result["country_code"] = parsed_origin["country_code"]
+        result["registry"] = parsed_origin["registry"]
+
+        try:
+            asn_ans = await resolver.resolve(
+                f"AS{parsed_origin['asn']}.asn.cymru.com", "TXT", lifetime=4
+            )
+            for ans in asn_ans:
+                asn_txt = b"".join(ans.strings).decode("utf-8", errors="replace")
+                org = parse_cymru_asn_txt(asn_txt)
+                if org:
+                    result["org_name"] = org
+                break
+        except Exception:
+            pass
+    except Exception as exc:
+        result["error"] = f"ASN lookup failed: {exc}"
+
+    return result

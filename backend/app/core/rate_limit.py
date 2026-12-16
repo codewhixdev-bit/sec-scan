@@ -7,7 +7,7 @@ from app.core.store import KeyValueStore
 
 BURST_LIMIT = 2
 BURST_WINDOW_SECONDS = 60
-DAILY_LIMIT = 8
+DAILY_LIMIT = 5
 DAILY_WINDOW_SECONDS = 86400
 
 

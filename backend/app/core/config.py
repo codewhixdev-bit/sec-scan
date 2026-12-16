@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -9,6 +9,8 @@ class Settings:
     upstash_redis_rest_token: str
     turnstile_secret_key: str
     allowed_origins: list[str]
+    ci_api_keys: list[str] = field(default_factory=list)
+    audit_signing_private_key: str = ""
 
     @property
     def is_production(self) -> bool:
@@ -33,10 +35,15 @@ def get_settings() -> Settings:
     if not allowed_origins:
         allowed_origins = ["https://sec-scan.codewhix.lol"]
 
+    raw_ci_keys = os.getenv("CI_API_KEYS", "")
+    ci_api_keys = [k.strip() for k in raw_ci_keys.split(",") if k.strip()]
+
     return Settings(
         env=env,
         upstash_redis_rest_url=os.getenv("UPSTASH_REDIS_REST_URL", "").strip(),
         upstash_redis_rest_token=os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip(),
         turnstile_secret_key=os.getenv("TURNSTILE_SECRET_KEY", "").strip(),
         allowed_origins=allowed_origins,
+        ci_api_keys=ci_api_keys,
+        audit_signing_private_key=os.getenv("AUDIT_SIGNING_PRIVATE_KEY", "").strip(),
     )

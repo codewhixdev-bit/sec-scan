@@ -6,14 +6,16 @@ from typing import Awaitable, Callable
 import httpx
 
 from app.core.security import SSRFBlockedError, resolve_and_validate_host
-from app.findings.content import interpret_content
+from app.findings.content import interpret_content, interpret_js_secrets
 from app.findings.dns import (
     interpret_dkim,
     interpret_dmarc,
     interpret_email_transport,
     interpret_spf,
+    interpret_spoofing_matrix,
 )
 from app.findings.dns_security import (
+    interpret_asn_info,
     interpret_caa,
     interpret_ct_logs,
     interpret_dnssec,
@@ -21,9 +23,10 @@ from app.findings.dns_security import (
 )
 from app.findings.exposure import interpret_exposure
 from app.findings.headers import interpret_headers
-from app.findings.https import interpret_https
+from app.findings.https import interpret_http3, interpret_https
+from app.findings.supply_chain import interpret_supply_chain
 from app.findings.tls import interpret_tls
-from app.scanners.content import check_html_content
+from app.scanners.content import check_html_content, check_js_secrets
 from app.scanners.dns import (
     check_dkim,
     check_dmarc,
@@ -36,12 +39,19 @@ from app.scanners.dns_security import (
     check_dnssec,
     check_subdomain_takeover,
 )
-from app.scanners.domain_intel import check_ct_logs, check_domain_intel
+from app.scanners.domain_intel import check_asn_info, check_ct_logs, check_domain_intel
 from app.scanners.exposure import check_exposure
 from app.scanners.headers import check_headers
-from app.scanners.http_client import USER_AGENT, safe_fetch, trace_http_redirect
+from app.scanners.http_client import (
+    USER_AGENT,
+    create_pinned_async_client,
+    safe_fetch,
+    trace_http_redirect,
+)
 from app.scanners.https import check_https
+from app.scanners.supply_chain import check_supply_chain
 from app.scanners.tls import check_tls
+from app.scoring.attack_chains import correlate_attack_chains
 from app.scoring.score import calculate_score
 
 ProgressCallback = Callable[[str, str, str], Awaitable[None]]
@@ -82,7 +92,11 @@ async def run_scan(
     headers = {"User-Agent": USER_AGENT}
     pinned_ip = resolution.all_ips[0] if resolution.all_ips else None
 
-    async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+    async with create_pinned_async_client(
+        timeout=timeout,
+        headers=headers,
+        initial_resolution=resolution,
+    ) as client:
         # Step 1: Shared HTTPS fetch (with untrusted Origin for CORS audit) + HTTP trace + TLS
         await _emit(on_progress, "transport", "active")
 
@@ -125,9 +139,19 @@ async def run_scan(
             return res
 
         async def _run_content():
-            res = check_html_content(domain, https_response)
+            content_res = check_html_content(domain, https_response)
+            js_sec_res, supply_res = await asyncio.gather(
+                check_js_secrets(
+                    domain,
+                    https_response,
+                    content_res.get("all_script_urls", []),
+                    client=client,
+                    initial_resolution=resolution,
+                ),
+                check_supply_chain(domain, https_response),
+            )
             await _emit(on_progress, "content", "completed")
-            return res
+            return content_res, js_sec_res, supply_res
 
         async def _run_exposure():
             res = await check_exposure(
@@ -148,22 +172,23 @@ async def run_scan(
             return mx_res, spf_res, dmarc_res, dkim_res, et_res
 
         async def _run_dns_sec():
-            dnssec_res, caa_res, takeover_res, ct_res, intel_res = await asyncio.gather(
+            dnssec_res, caa_res, takeover_res, ct_res, asn_res, intel_res = await asyncio.gather(
                 check_dnssec(domain),
                 check_caa(domain),
                 check_subdomain_takeover(domain, client=client),
                 check_ct_logs(domain, client=client),
+                check_asn_info(resolution),
                 check_domain_intel(domain, resolution=resolution, client=client),
             )
             await _emit(on_progress, "dns_sec", "completed")
-            return dnssec_res, caa_res, takeover_res, ct_res, intel_res
+            return dnssec_res, caa_res, takeover_res, ct_res, asn_res, intel_res
 
         (
             headers_result,
-            content_result,
+            (content_result, js_secrets_result, supply_chain_result),
             exposure_result,
             (mx_result, spf_result, dmarc_result, dkim_result, email_transport_result),
-            (dnssec_result, caa_result, takeover_result, ct_result, intel_result),
+            (dnssec_result, caa_result, takeover_result, ct_result, asn_result, intel_result),
         ) = await asyncio.gather(
             _run_headers(),
             _run_content(),
@@ -174,29 +199,50 @@ async def run_scan(
 
     # Interpret all findings
     https_finding = interpret_https(https_result)
+    http3_finding = interpret_http3(https_result)
     tls_finding = interpret_tls(tls_result)
     headers_findings = interpret_headers(headers_result)
     content_findings = interpret_content(content_result)
+    js_secrets_finding = interpret_js_secrets(js_secrets_result)
+    supply_chain_finding = interpret_supply_chain(supply_chain_result)
     exposure_findings = interpret_exposure(exposure_result)
     spf_finding = interpret_spf(spf_result, mx_result=mx_result)
     dmarc_finding = interpret_dmarc(dmarc_result)
     dkim_finding = interpret_dkim(dkim_result, mx_result=mx_result)
+    spoofing_matrix_finding = interpret_spoofing_matrix(
+        mx_result, spf_result, dkim_result, dmarc_result
+    )
     email_transport_finding = interpret_email_transport(email_transport_result)
     dnssec_finding = interpret_dnssec(dnssec_result)
     caa_finding = interpret_caa(caa_result)
     takeover_finding = interpret_subdomain_takeover(takeover_result)
     ct_finding = interpret_ct_logs(ct_result)
+    asn_finding = interpret_asn_info(asn_result)
 
     checks = {
         "https": {"result": https_result, "finding": https_finding},
+        "http3": {
+            "result": {
+                "http3_supported": https_result.get("http3_supported", False),
+                "alt_svc": https_result.get("alt_svc"),
+                "h3_endpoints": https_result.get("h3_endpoints", []),
+            },
+            "finding": http3_finding,
+        },
         "tls": {"result": tls_result, "finding": tls_finding},
         "headers": {"result": headers_result, "findings": headers_findings},
         "content": {"result": content_result, "findings": content_findings},
+        "js_secrets": {"result": js_secrets_result, "finding": js_secrets_finding},
+        "supply_chain": {"result": supply_chain_result, "finding": supply_chain_finding},
         "exposure": {"result": exposure_result, "findings": exposure_findings},
         "mx": {"result": mx_result},
         "spf": {"result": spf_result, "finding": spf_finding},
         "dmarc": {"result": dmarc_result, "finding": dmarc_finding},
         "dkim": {"result": dkim_result, "finding": dkim_finding},
+        "email_spoofing_matrix": {
+            "result": spoofing_matrix_finding["raw_telemetry"]["spoofing_matrix"],
+            "finding": spoofing_matrix_finding,
+        },
         "email_transport": {
             "result": email_transport_result,
             "finding": email_transport_finding,
@@ -208,10 +254,12 @@ async def run_scan(
             "finding": takeover_finding,
         },
         "ct_logs": {"result": ct_result, "finding": ct_finding},
+        "asn_intel": {"result": asn_result, "finding": asn_finding},
         "domain_intel": {"result": intel_result},
     }
 
     scoring = calculate_score(checks)
+    attack_chains = correlate_attack_chains(scoring["findings"], checks)
     duration_ms = int((time.perf_counter() - started) * 1000)
 
     return {
@@ -220,6 +268,9 @@ async def run_scan(
         "score": scoring["score"],
         "summary": scoring["summary"],
         "categories": scoring["categories"],
+        "compliance_summary": scoring["compliance_summary"],
+        "attack_chains": attack_chains,
+        "supply_chain": supply_chain_result,
         "findings": scoring["findings"],
         "checks": checks,
         "meta": {
@@ -231,8 +282,14 @@ async def run_scan(
             "nameservers": intel_result.get("nameservers", []),
             "cdn_waf": headers_result.get("cdn_waf", []),
             "tls_version": tls_result.get("tls_version"),
+            "pqc_ready": bool(tls_result.get("pqc_ready")),
+            "pqc_group": tls_result.get("pqc_group"),
+            "http3_supported": https_result.get("http3_supported", False),
             "registrar": intel_result.get("registrar"),
             "domain_days_until_expiry": intel_result.get("days_until_expiry"),
             "frameworks": content_result.get("frameworks", []),
+            "asn": asn_result.get("asn"),
+            "asn_org": asn_result.get("org_name"),
+            "spoofing_matrix": spoofing_matrix_finding["raw_telemetry"]["spoofing_matrix"],
         },
     }

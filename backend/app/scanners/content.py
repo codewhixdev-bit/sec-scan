@@ -1,13 +1,95 @@
+import asyncio
+import base64
+import json
 import re
 from html.parser import HTMLParser
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-from app.scanners.http_client import SafeHttpResponse
+import httpx
+
+from app.core.security import DomainResolution, SSRFBlockedError
+from app.scanners.http_client import SafeHttpResponse, safe_fetch
 
 OUTDATED_JS_THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "jquery": (3, 5, 0),
     "bootstrap": (4, 3, 1),
 }
+
+MAX_JS_FILES = 4
+MAX_JS_BYTES = 500 * 1024
+JS_FETCH_TIMEOUT = 3.0
+
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("AWS Access Key", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
+    ("Stripe Live Key", re.compile(r"\b(sk_live_[0-9a-zA-Z]{24,})\b")),
+    ("Google API Key", re.compile(r"\b(AIza[0-9A-Za-z\-_]{35})\b")),
+    (
+        "Supabase Service Key",
+        re.compile(r"\b(sb_secret_[0-9A-Za-z\-_]{20,}|sbp_[0-9a-fA-F]{40})\b"),
+    ),
+]
+
+JWT_PATTERN = re.compile(
+    r"\b(eyJ[A-Za-z0-9\-_]{8,}\.eyJ[A-Za-z0-9\-_]{8,}\.[A-Za-z0-9\-_]{8,})\b"
+)
+
+
+def mask_secret(value: str) -> str:
+    """Mask sensitive tokens while keeping a short prefix and last 4 characters."""
+    if value.startswith("sk_live_") and len(value) > 12:
+        return f"sk_live_****{value[-4:]}"
+    if len(value) <= 10:
+        return "****"
+    return f"{value[:6]}****{value[-4:]}"
+
+
+def _is_public_supabase_anon_jwt(jwt_token: str) -> bool:
+    """Return True if the JWT payload explicitly marks role='anon' (public client key)."""
+    try:
+        payload_b64 = jwt_token.split(".")[1]
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+        obj = json.loads(decoded)
+        return isinstance(obj, dict) and str(obj.get("role", "")).lower() == "anon"
+    except Exception:
+        return False
+
+
+def scan_text_for_secrets(text: str, source_url: str = "") -> list[dict]:
+    """Scan JS text for high-confidence leaked credentials and mask any matches."""
+    findings: list[dict] = []
+    seen_masked: set[tuple[str, str]] = set()
+
+    for secret_type, pattern in SECRET_PATTERNS:
+        for match in pattern.finditer(text):
+            raw_val = match.group(1)
+            masked = mask_secret(raw_val)
+            key = (secret_type, masked)
+            if key in seen_masked:
+                continue
+            seen_masked.add(key)
+            findings.append({
+                "type": secret_type,
+                "masked": masked,
+                "source": source_url[:160],
+            })
+
+    for match in JWT_PATTERN.finditer(text):
+        raw_jwt = match.group(1)
+        if _is_public_supabase_anon_jwt(raw_jwt):
+            continue
+        masked = mask_secret(raw_jwt)
+        key = ("JWT / Service Key", masked)
+        if key in seen_masked:
+            continue
+        seen_masked.add(key)
+        findings.append({
+            "type": "JWT / Service Key",
+            "masked": masked,
+            "source": source_url[:160],
+        })
+
+    return findings
 
 
 def _parse_semver(version_str: str) -> tuple[int, int, int] | None:
@@ -142,6 +224,96 @@ def _detect_cms_frameworks(
     return detected
 
 
+def extract_same_origin_scripts(
+    base_url: str, script_urls: list[str], limit: int = MAX_JS_FILES
+) -> list[str]:
+    """Resolve and deduplicate up to `limit` same-origin HTTPS script URLs."""
+    parsed_base = urlparse(base_url)
+    base_host = (parsed_base.hostname or "").lower()
+    if not base_host:
+        return []
+
+    same_origin: list[str] = []
+    seen: set[str] = set()
+
+    for raw in script_urls:
+        resolved = urljoin(base_url, raw)
+        parsed = urlparse(resolved)
+        if parsed.scheme != "https":
+            continue
+        if (parsed.hostname or "").lower() != base_host:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        same_origin.append(resolved)
+        if len(same_origin) >= limit:
+            break
+
+    return same_origin
+
+
+async def check_js_secrets(
+    domain: str,
+    https_response: SafeHttpResponse | None,
+    script_urls: list[str],
+    client: httpx.AsyncClient | None = None,
+    initial_resolution: DomainResolution | None = None,
+) -> dict:
+    """
+    Fetch up to 4 same-origin JS bundles (3s timeout, 500 KB cap, SSRF-pinned)
+    and scan for high-confidence leaked secrets.
+    """
+    result = {
+        "check": "js_secrets",
+        "scripts_scanned": 0,
+        "script_urls": [],
+        "secrets_found": [],
+    }
+
+    if not https_response or not script_urls:
+        return result
+
+    targets = extract_same_origin_scripts(https_response.url, script_urls, MAX_JS_FILES)
+    if not targets:
+        return result
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=JS_FETCH_TIMEOUT)
+
+    async def _fetch_and_scan(script_url: str) -> tuple[str, list[dict]]:
+        try:
+            resp = await asyncio.wait_for(
+                safe_fetch(
+                    script_url,
+                    client,
+                    max_redirects=2,
+                    max_body_bytes=MAX_JS_BYTES,
+                    initial_resolution=initial_resolution,
+                ),
+                timeout=JS_FETCH_TIMEOUT,
+            )
+            if resp.status_code != 200:
+                return script_url, []
+            return script_url, scan_text_for_secrets(resp.body_text, script_url)
+        except (httpx.RequestError, SSRFBlockedError, ValueError, asyncio.TimeoutError):
+            return script_url, []
+
+    try:
+        scanned = await asyncio.gather(*[_fetch_and_scan(u) for u in targets])
+        all_secrets: list[dict] = []
+        for u, matches in scanned:
+            result["script_urls"].append(u[:160])
+            all_secrets.extend(matches)
+        result["scripts_scanned"] = len(scanned)
+        result["secrets_found"] = all_secrets[:20]
+        return result
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 def check_html_content(domain: str, https_response: SafeHttpResponse | None) -> dict:
     """
     Passively inspect the already-fetched HTTPS HTML document for:
@@ -162,6 +334,7 @@ def check_html_content(domain: str, https_response: SafeHttpResponse | None) -> 
         "frameworks": [],
         "js_libraries": [],
         "outdated_libraries": [],
+        "all_script_urls": [],
     }
 
     if not https_response or "html" not in https_response.content_type.lower():
@@ -197,4 +370,5 @@ def check_html_content(domain: str, https_response: SafeHttpResponse | None) -> 
     result["frameworks"] = frameworks
     result["js_libraries"] = js_libs
     result["outdated_libraries"] = outdated_libs
+    result["all_script_urls"] = parser.all_script_urls[:30]
     return result
