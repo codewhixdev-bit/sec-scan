@@ -68,6 +68,13 @@ export default function CommandPalette({
           run: () => onSwitchTab?.("topology"),
         },
         {
+          id: "tab-waterfall",
+          group: "VIEW TAB",
+          label: "VIEW: REDIRECT WATERFALL",
+          hint: "HOP TIMINGS",
+          run: () => onSwitchTab?.("waterfall"),
+        },
+        {
           id: "sev-all",
           group: "FILTER FINDINGS",
           label: "SHOW ALL FINDINGS",

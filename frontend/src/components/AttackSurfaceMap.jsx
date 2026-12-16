@@ -1,9 +1,9 @@
 import { useMemo, useState } from "react";
 
 const TONE_STYLES = {
-  ok: { stroke: "#39ff88", badgeBg: "#0d2115", text: "#39ff88", label: "HARDENED" },
-  warn: { stroke: "#ffb020", badgeBg: "#211809", text: "#ffb020", label: "WARNING" },
-  crit: { stroke: "#ff5a5a", badgeBg: "#240e0e", text: "#ff5a5a", label: "CRITICAL" },
+  ok: { stroke: "#10B981", badgeBg: "rgba(16, 185, 129, 0.12)", text: "#10B981", label: "HARDENED" },
+  warn: { stroke: "#F59E0B", badgeBg: "rgba(245, 158, 11, 0.12)", text: "#F59E0B", label: "WARNING" },
+  crit: { stroke: "#EF4444", badgeBg: "rgba(239, 68, 68, 0.12)", text: "#EF4444", label: "CRITICAL" },
 };
 
 function truncate(str, max = 26) {
@@ -175,7 +175,7 @@ export default function AttackSurfaceMap({ scanResult, defaultOpen = true }) {
                 markerHeight="6"
                 orient="auto-start-reverse"
               >
-                <path d="M 0 1 L 10 5 L 0 9 z" fill="#39ff88" />
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981" />
               </marker>
             </defs>
 
@@ -193,7 +193,7 @@ export default function AttackSurfaceMap({ scanResult, defaultOpen = true }) {
                       y1={midY}
                       x2={nextX - 6}
                       y2={midY}
-                      stroke="#39ff88"
+                      stroke="#3F3F46"
                       strokeOpacity="0.6"
                       strokeWidth="1.5"
                       strokeDasharray="4 3"
@@ -207,7 +207,7 @@ export default function AttackSurfaceMap({ scanResult, defaultOpen = true }) {
                     width={nodeW}
                     height={nodeH}
                     rx="3"
-                    fill="#090f0b"
+                    fill="#111114"
                     stroke={style.stroke}
                     strokeWidth="1.2"
                   />
@@ -218,13 +218,13 @@ export default function AttackSurfaceMap({ scanResult, defaultOpen = true }) {
                     width={nodeW}
                     height="28"
                     rx="2"
-                    fill="#101812"
+                    fill="#18181B"
                   />
 
                   <text
                     x={x + 12}
                     y={topY + 18}
-                    fill="#39ff88"
+                    fill="#10B981"
                     fontFamily="Courier New, monospace"
                     fontSize="10"
                     fontWeight="bold"
@@ -235,7 +235,7 @@ export default function AttackSurfaceMap({ scanResult, defaultOpen = true }) {
                   <text
                     x={x + 32}
                     y={topY + 18}
-                    fill="#dce8df"
+                    fill="#FAFAFA"
                     fontFamily="Courier New, monospace"
                     fontSize="10"
                     fontWeight="bold"

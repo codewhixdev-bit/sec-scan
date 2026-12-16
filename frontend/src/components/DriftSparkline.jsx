@@ -30,8 +30,8 @@ export default function DriftSparkline({ sparkline }) {
       >
         <polyline
           fill="none"
-          stroke="#39ff88"
-          strokeWidth="1.6"
+          stroke="#10B981"
+          strokeWidth="1.75"
           points={polylinePts}
         />
         {points.map((p, i) => (
@@ -39,11 +39,11 @@ export default function DriftSparkline({ sparkline }) {
             key={i}
             cx={p.x}
             cy={p.y}
-            r={i === points.length - 1 ? 3 : 1.8}
-            fill={i === points.length - 1 ? "#39ff88" : "#6c8c77"}
+            r={i === points.length - 1 ? 3.2 : 2}
+            fill={i === points.length - 1 ? "#10B981" : "#71717A"}
           />
         ))}
-        <circle cx={last.x} cy={last.y} r="5" fill="#39ff88" fillOpacity="0.2" />
+        <circle cx={last.x} cy={last.y} r="5.5" fill="#10B981" fillOpacity="0.22" />
       </svg>
     </div>
   );

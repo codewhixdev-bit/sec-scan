@@ -1,89 +1,99 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap");
+
 :root {
-  font-family:
-    Inter,
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  color-scheme: dark;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  color: #e5eee7;
+  --bg-obsidian: #09090b;
+  --bg-surface: #111114;
+  --bg-surface-elevated: #16161b;
+  --bg-input: #0c0c0f;
+  --border-subtle: #222228;
+  --border-hover: #32323c;
+  --border-active: #3f3f4b;
 
-  background: #070b08;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
 
-  font-synthesis: none;
+  --emerald: #10b981;
+  --emerald-soft: rgba(16, 185, 129, 0.12);
+  --emerald-border: rgba(16, 185, 129, 0.3);
 
-  text-rendering: optimizeLegibility;
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.12);
+  --amber-border: rgba(245, 158, 11, 0.3);
 
+  --rose: #ef4444;
+  --rose-soft: rgba(239, 68, 68, 0.12);
+  --rose-border: rgba(239, 68, 68, 0.3);
+
+  --cyan: #06b6d4;
+  --cyan-soft: rgba(6, 182, 212, 0.12);
+  --cyan-border: rgba(6, 182, 212, 0.3);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: var(--bg-obsidian);
+  scroll-behavior: smooth;
   -webkit-font-smoothing: antialiased;
-
   -moz-osx-font-smoothing: grayscale;
 }
 
-
-* {
-  box-sizing: border-box;
-
-  margin: 0;
-  padding: 0;
-}
-
-
-html {
-  scroll-behavior: smooth;
-}
-
-
 body {
+  margin: 0;
   min-width: 320px;
-
   min-height: 100vh;
-
-  background:
-    radial-gradient(
-      circle at top center,
-      #111c14 0%,
-      #090d0a 40%,
-      #060806 100%
-    );
-
-  color: #e5eee7;
+  background-color: var(--bg-obsidian);
+  background-image: radial-gradient(
+    ellipse 80% 50% at 50% -10%,
+    rgba(16, 185, 129, 0.06),
+    transparent 65%
+  );
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-x: hidden;
 }
 
+#root {
+  min-height: 100vh;
+}
 
 button,
-input {
-  font: inherit;
+input,
+textarea,
+select {
+  font-family: inherit;
 }
-
-
-button {
-  -webkit-tap-highlight-color: transparent;
-}
-
 
 ::selection {
-  background: #39ff88;
-
-  color: #071008;
+  background: rgba(16, 185, 129, 0.25);
+  color: #fafafa;
 }
 
-
-/* Scrollbar */
-
 ::-webkit-scrollbar {
-  width: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #080c09;
+  background: var(--bg-obsidian);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #26382b;
+  background: #27272e;
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #39ff88;
+  background: #3a3a45;
 }

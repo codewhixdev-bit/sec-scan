@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import AttackChainsView from "./components/AttackChainsView";
 import AttackSurfaceMap from "./components/AttackSurfaceMap";
@@ -25,161 +25,288 @@ import {
 } from "./utils/scanInsights";
 
 const API_URL =
-  import.meta.env.VITE_API_URL || "https://sec-scan-api.onrender.com";
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.DEV
+    ? "http://localhost:8000"
+    : "https://sec-scan-api.onrender.com");
+
 const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY || "";
 
-const HISTORY_KEY = "sec_scan_history_v2";
-const QUOTA_KEY = "sec_scan_quota_v4";
-const MAX_HISTORY = 10;
-const PRESET_TARGETS = ["cloudflare.com", "github.com", "stripe.com"];
+const HISTORY_KEY = "sec_scan_history_v1";
+const QUOTA_KEY = "sec_scan_quota_v1";
+const DAILY_LIMIT = 5;
 
-const DEFAULT_PIPELINE_STEPS = [
-  { id: "dns_ssrf", label: "RESOLVING TARGET & VERIFYING NETWORK BOUNDARY", status: "waiting", latencyMs: null },
-  { id: "transport", label: "CHECKING HTTPS, TLS 1.3 PQC & HTTP/3 ALT-SVC", status: "waiting", latencyMs: null },
-  { id: "headers", label: "ANALYZING HEADERS, CORS, COOKIES & FINGERPRINT", status: "waiting", latencyMs: null },
-  { id: "content", label: "INSPECTING HTML, SUPPLY CHAIN & JS BUNDLE SECRETS", status: "waiting", latencyMs: null },
-  { id: "exposure", label: "PROBING SECURITY.TXT, API SPECS & DOTFILES", status: "waiting", latencyMs: null },
-  { id: "email", label: "VERIFYING MX, SPF, DMARC, DKIM & SPOOFING MATRIX", status: "waiting", latencyMs: null },
-  { id: "dns_sec", label: "INSPECTING DNSSEC, CAA, TAKEOVER, ASN & CT LOGS", status: "waiting", latencyMs: null },
+const PRESET_DOMAINS = [
+  "cloudflare.com",
+  "vercel.com",
+  "github.com",
+  "stripe.com",
 ];
 
-const CATEGORY_TABS = [
-  { id: "all", label: "ALL" },
-  { id: "transport", label: "TRANSPORT" },
-  { id: "browser_defense", label: "BROWSER" },
-  { id: "email_auth", label: "EMAIL" },
-  { id: "dns_security", label: "DNS" },
-  { id: "exposure", label: "EXPOSURE" },
-];
+const SEVERITY_LABELS = {
+  all: "All",
+  critical: "Critical",
+  warning: "Warning",
+  info: "Secure",
+};
 
-const SEVERITY_FILTERS = [
-  { id: "all", label: "ALL" },
-  { id: "critical", label: "CRITICAL" },
-  { id: "warning", label: "WARNING" },
-  { id: "info", label: "SECURE" },
-];
+function isSecureFinding(f) {
+  return (
+    f.status === "SECURE" ||
+    (f.status !== "INFO" && f.severity === "info")
+  );
+}
 
-function getInitialSharedDomain() {
-  try {
-    return new URLSearchParams(window.location.search).get("domain") || "";
-  } catch {
-    return "";
-  }
+function isInfoOnlyFinding(f) {
+  return f.status === "INFO";
 }
 
 function loadHistory() {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveToHistory(result) {
-  try {
-    const existing = loadHistory().filter((item) => item.domain !== result.domain);
-    const updated = [result, ...existing].slice(0, MAX_HISTORY);
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(updated));
-    return updated;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 }
 
 function loadQuota() {
-  const fallback = { remaining: 5, limit: 5, resetAt: null };
   try {
     const raw = localStorage.getItem(QUOTA_KEY);
-    if (!raw) return fallback;
+    if (!raw) return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
     const parsed = JSON.parse(raw);
-    if (parsed.resetAt && Date.now() > parsed.resetAt * 1000) {
-      return fallback;
+    if (
+      parsed.resetAt &&
+      Number(parsed.resetAt) * 1000 <= Date.now()
+    ) {
+      return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
     }
     return {
+      limit: Number(parsed.limit) || DAILY_LIMIT,
       remaining:
-        typeof parsed.remaining === "number" ? parsed.remaining : fallback.remaining,
-      limit: typeof parsed.limit === "number" ? parsed.limit : fallback.limit,
-      resetAt: parsed.resetAt || null,
+        parsed.remaining !== undefined && parsed.remaining !== null
+          ? Number(parsed.remaining)
+          : DAILY_LIMIT,
+      resetAt: parsed.resetAt ? Number(parsed.resetAt) : null,
     };
   } catch {
-    return fallback;
+    return { limit: DAILY_LIMIT, remaining: DAILY_LIMIT, resetAt: null };
   }
 }
 
-function saveQuota(quota) {
+function saveQuota(nextQuota) {
   try {
-    localStorage.setItem(QUOTA_KEY, JSON.stringify(quota));
+    localStorage.setItem(QUOTA_KEY, JSON.stringify(nextQuota));
   } catch {
-    // ignore storage failures
+    // ignore storage quota errors
   }
 }
 
-function formatResetTooltip(resetAt) {
-  if (!resetAt) return "Rolling 24h uncached scan quota (cached scans are free)";
+function getInitialSharedDomain() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("domain")?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+function formatDuration(ms) {
+  if (ms === undefined || ms === null) return "—";
+  const num = Number(ms);
+  if (Number.isNaN(num)) return "—";
+  if (num < 1000) return `${Math.round(num)}ms`;
+  return `${(num / 1000).toFixed(2)}s`;
+}
+
+function formatResetCountdown(resetAt) {
+  if (!resetAt) return "Rolling 24h window";
   const diffSec = Math.max(0, Math.floor(resetAt - Date.now() / 1000));
   const hrs = Math.floor(diffSec / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
-  return `Quota resets in ~${hrs}h ${mins}m (cached scans do not consume quota)`;
+  return `Resets in ${hrs}h ${mins}m`;
 }
 
-function App() {
-  const initialSharedDomain = getInitialSharedDomain();
-  const [domain, setDomain] = useState(initialSharedDomain);
-  const [scanResult, setScanResult] = useState(null);
+function FindingCard({ finding, highlighted }) {
+  const [showTelemetry, setShowTelemetry] = useState(false);
+  const [activeStack, setActiveStack] = useState(0);
+  const [copiedFix, setCopiedFix] = useState(false);
+
+  const presets = useMemo(() => getRemediationPresets(finding), [finding]);
+  const activePreset = presets[activeStack] || presets[0] || null;
+
+  const toneClass =
+    finding.severity === "critical"
+      ? "sev-critical"
+      : finding.severity === "warning"
+        ? "sev-warning"
+        : isInfoOnlyFinding(finding)
+          ? "sev-info"
+          : "sev-secure";
+
+  const statusText =
+    finding.status ||
+    (finding.severity === "critical"
+      ? "CRITICAL"
+      : finding.severity === "warning"
+        ? "WARNING"
+        : "SECURE");
+
+  const handleCopySnippet = async (code) => {
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedFix(true);
+      setTimeout(() => setCopiedFix(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <article
+      id={`finding-${finding.id}`}
+      className={`finding-card ${toneClass} ${highlighted ? "is-highlighted" : ""}`}
+    >
+      <div className="finding-card-top">
+        <div className="finding-title-group">
+          <div className="finding-meta-row">
+            <span className={`status-pill ${toneClass}`}>{statusText}</span>
+            <span className="finding-cat-pill">{finding.category}</span>
+            <span className="finding-id-mono">{finding.id}</span>
+          </div>
+          <h3 className="finding-title">{finding.title}</h3>
+        </div>
+
+        {Array.isArray(finding.compliance) && finding.compliance.length > 0 && (
+          <div className="finding-compliance-tags">
+            {finding.compliance.map((ctrl) => (
+              <span className="compliance-tag" key={ctrl}>
+                {ctrl}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <p className="finding-summary">{finding.summary}</p>
+
+      {(finding.why_it_matters || finding.recommendation || finding.remediation) && (
+        <div className="finding-guidance">
+          {finding.why_it_matters && (
+            <div className="guidance-row">
+              <span className="guidance-label">Impact</span>
+              <span className="guidance-text">{finding.why_it_matters}</span>
+            </div>
+          )}
+          {(finding.recommendation || finding.remediation) && (
+            <div className="guidance-row">
+              <span className="guidance-label">Remediation</span>
+              <span className="guidance-text">
+                {finding.recommendation || finding.remediation}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {presets.length > 0 && activePreset && (
+        <div className="remediation-box">
+          <div className="remediation-toolbar">
+            <div className="remediation-tabs">
+              {presets.map((p, idx) => (
+                <button
+                  type="button"
+                  key={p.id || p.label}
+                  className={`stack-tab ${idx === activeStack ? "active" : ""}`}
+                  onClick={() => setActiveStack(idx)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="copy-code-btn"
+              onClick={() => handleCopySnippet(activePreset.code)}
+            >
+              {copiedFix ? "Copied ✓" : "Copy Fix"}
+            </button>
+          </div>
+          <pre className="remediation-code">
+            <code>{activePreset.code}</code>
+          </pre>
+        </div>
+      )}
+
+      {(finding.raw_telemetry || finding.evidence) && (
+        <div className="telemetry-drawer">
+          <button
+            type="button"
+            className="telemetry-toggle"
+            onClick={() => setShowTelemetry((v) => !v)}
+          >
+            <span>{showTelemetry ? "▾ Hide Raw Telemetry" : "▸ Inspect Raw Telemetry"}</span>
+          </button>
+          {showTelemetry && (
+            <pre className="telemetry-pre">
+              <code>
+                {JSON.stringify(
+                  finding.raw_telemetry || finding.evidence,
+                  null,
+                  2
+                )}
+              </code>
+            </pre>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}
+
+export default function App() {
+  const [domain, setDomain] = useState(getInitialSharedDomain);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [rateLimitBanner, setRateLimitBanner] = useState(null);
-  const [pipelineSteps, setPipelineSteps] = useState(DEFAULT_PIPELINE_STEPS);
+  const [scanResult, setScanResult] = useState(null);
+  const [streamEvents, setStreamEvents] = useState([]);
 
   const [engineStatus, setEngineStatus] = useState("waking");
-  const [quota, setQuota] = useState(() => loadQuota());
+  const [quota, setQuota] = useState(loadQuota);
+  const [rateLimitWait, setRateLimitWait] = useState(0);
 
   const [turnstileToken, setTurnstileToken] = useState("");
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
+  const [history, setHistory] = useState(loadHistory);
   const [activeTab, setActiveTab] = useState("findings");
-  const [categoryFilter, setCategoryFilter] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
+  const [categoryFilter, setCategoryFilter] = useState("all");
   const [complianceFilter, setComplianceFilter] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [expandedTelemetry, setExpandedTelemetry] = useState({});
-  const [activeStackTab, setActiveStackTab] = useState({});
-  const [copiedId, setCopiedId] = useState(null);
-  const [copiedLink, setCopiedLink] = useState(false);
-  const [copiedHash, setCopiedHash] = useState(false);
+  const [highlightedFindingId, setHighlightedFindingId] = useState(null);
 
-  const [history, setHistory] = useState(() => loadHistory());
-  const [compareSelection, setCompareSelection] = useState([]);
-  const [compareMode, setCompareMode] = useState(false);
+  const [compareSecondaryDomain, setCompareSecondaryDomain] = useState("");
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [badgeModalOpen, setBadgeModalOpen] = useState(false);
-  const [ciModalOpen, setCiModalOpen] = useState(false);
-  const [verifyModalOpen, setVerifyModalOpen] = useState(false);
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const [badgeOpen, setBadgeOpen] = useState(false);
+  const [ciGateOpen, setCiGateOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [copiedState, setCopiedState] = useState(null);
 
-  const abortControllerRef = useRef(null);
-  const scanStartRef = useRef(0);
+  const abortRef = useRef(null);
+  const exportMenuRef = useRef(null);
 
-  // Global Ctrl+K / Cmd+K shortcut for Command Palette
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  // Silent cold-start /health wake-up ping
+  // Silent Render backend wake-up ping
   useEffect(() => {
     let active = true;
     fetch(`${API_URL}/health`)
       .then((res) => {
-        if (!active) return;
-        setEngineStatus(res.ok ? "online" : "offline");
+        if (active && res.ok) setEngineStatus("online");
       })
       .catch(() => {
         if (active) setEngineStatus("offline");
@@ -189,1530 +316,1302 @@ function App() {
     };
   }, []);
 
-  // Countdown timer for 429 Retry-After banner
+  // Rate limit countdown ticker
   useEffect(() => {
-    if (!rateLimitBanner || rateLimitBanner.retryAfter <= 0) return undefined;
-    const id = setInterval(() => {
-      setRateLimitBanner((prev) => {
-        if (!prev) return null;
-        if (prev.retryAfter <= 1) return null;
-        return { ...prev, retryAfter: prev.retryAfter - 1 };
-      });
+    if (rateLimitWait <= 0) return undefined;
+    const timer = setInterval(() => {
+      setRateLimitWait((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
-    return () => clearInterval(id);
-  }, [rateLimitBanner]);
+    return () => clearInterval(timer);
+  }, [rateLimitWait]);
 
-  const syncUrlDomain = (targetDomain) => {
-    const url = new URL(window.location.href);
-    if (targetDomain) {
-      url.searchParams.set("domain", targetDomain);
-    } else {
-      url.searchParams.delete("domain");
-    }
-    window.history.replaceState({}, "", url.toString());
-  };
-
-  const syncQuotaFromHeaders = (headers) => {
-    const remRaw = headers.get("X-RateLimit-Remaining");
-    const limRaw = headers.get("X-RateLimit-Limit");
-    const resetRaw = headers.get("X-RateLimit-Reset");
-    if (remRaw === null && limRaw === null) return;
-
-    setQuota((prev) => {
-      const next = {
-        remaining: remRaw !== null ? Number(remRaw) : prev.remaining,
-        limit: limRaw !== null ? Number(limRaw) : prev.limit,
-        resetAt: resetRaw !== null ? Number(resetRaw) : prev.resetAt,
-      };
-      saveQuota(next);
-      return next;
-    });
-  };
-
-  const finalizeResult = (data) => {
-    setScanResult(data);
-    setEngineStatus("online");
-    setRateLimitBanner(null);
-    setCompareMode(false);
-    setActiveTab("findings");
-    setCategoryFilter("all");
-    setSeverityFilter("all");
-    setComplianceFilter(null);
-    setSearchQuery("");
-    setExpandedTelemetry({});
-    syncUrlDomain(data.domain);
-    const nextHistory = saveToHistory(data);
-    if (nextHistory.length) {
-      setHistory(nextHistory);
-    }
-  };
-
-  const handleHttpError = async (response) => {
-    syncQuotaFromHeaders(response.headers);
-    let detail = "SCAN FAILED";
-    try {
-      const errBody = await response.json();
-      detail =
-        typeof errBody.detail === "string"
-          ? errBody.detail
-          : errBody.detail?.[0]?.msg || detail;
-    } catch {
-      // ignore non-json error body
-    }
-
-    if (response.status === 429) {
-      const retryRaw = Number(response.headers.get("Retry-After") || 60);
-      setRateLimitBanner({
-        retryAfter: Number.isFinite(retryRaw) && retryRaw > 0 ? retryRaw : 60,
-        message: detail,
-      });
-      throw new Error(detail);
-    }
-
-    throw new Error(detail);
-  };
-
-  const fallbackPostScan = async (targetDomain, refresh, tokenToSend, signal) => {
-    const response = await fetch(`${API_URL}/api/scans`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal,
-      body: JSON.stringify({
-        domain: targetDomain,
-        refresh,
-        turnstile_token: tokenToSend || null,
-      }),
-    });
-
-    if (!response.ok) {
-      await handleHttpError(response);
-    }
-
-    syncQuotaFromHeaders(response.headers);
-    const data = await response.json();
-    finalizeResult(data);
-  };
-
-  const streamScanViaFetch = async (
-    targetDomain,
-    refresh,
-    tokenToSend,
-    signal
-  ) => {
-    const params = new URLSearchParams({
-      domain: targetDomain,
-      refresh: refresh ? "true" : "false",
-    });
-    if (tokenToSend) {
-      params.set("token", tokenToSend);
-    }
-
-    const response = await fetch(`${API_URL}/api/scans/stream?${params.toString()}`, {
-      method: "GET",
-      signal,
-    });
-
-    if (!response.ok) {
-      await handleHttpError(response);
-    }
-
-    syncQuotaFromHeaders(response.headers);
-
-    if (!response.body) {
-      throw new Error("STREAM_FALLBACK");
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let completed = false;
-
-    const processEventBlock = (block) => {
-      const lines = block.split(/\r?\n/);
-      let eventType = "message";
-      const dataLines = [];
-
-      for (const line of lines) {
-        if (line.startsWith("event:")) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trim());
-        }
-      }
-
-      if (!dataLines.length) return;
-      const payload = JSON.parse(dataLines.join("\n"));
-
-      if (eventType === "init" && Array.isArray(payload.steps)) {
-        setPipelineSteps(
-          payload.steps.map((s) => ({ ...s, status: "waiting", latencyMs: null }))
-        );
-      } else if (eventType === "step") {
-        const elapsed = Math.round(performance.now() - scanStartRef.current);
-        setPipelineSteps((prev) =>
-          prev.map((step) =>
-            step.id === payload.id
-              ? {
-                  ...step,
-                  status: payload.status,
-                  latencyMs:
-                    payload.status === "completed" ? elapsed : step.latencyMs,
-                }
-              : step
-          )
-        );
-      } else if (eventType === "complete") {
-        completed = true;
-        finalizeResult(payload);
-      } else if (eventType === "scan_error") {
-        throw new Error(payload.message || "SCAN FAILED");
-      }
-    };
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const parts = buffer.split(/\r?\n\r?\n/);
-      buffer = parts.pop() || "";
-
-      for (const part of parts) {
-        if (part.trim()) {
-          processEventBlock(part);
-        }
-      }
-    }
-
-    if (buffer.trim()) {
-      processEventBlock(buffer);
-    }
-
-    if (!completed) {
-      throw new Error("STREAM_FALLBACK");
-    }
-  };
-
-  const runDomainScan = async (rawTarget, refresh = false) => {
-    const clean = rawTarget.trim();
-    if (!clean) {
-      setError("TARGET DOMAIN REQUIRED");
-      return;
-    }
-
-    if (TURNSTILE_SITE_KEY && !turnstileToken) {
-      setError("PLEASE COMPLETE THE TURNSTILE VERIFICATION FIRST");
-      return;
-    }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-    scanStartRef.current = performance.now();
-
-    const tokenForRun = turnstileToken;
-    setLoading(true);
-    setError("");
-    setRateLimitBanner(null);
-    setScanResult(null);
-    setCompareMode(false);
-    setPipelineSteps(
-      DEFAULT_PIPELINE_STEPS.map((s) => ({
-        ...s,
-        status: "waiting",
-        latencyMs: null,
-      }))
-    );
-
-    try {
-      try {
-        await streamScanViaFetch(clean, refresh, tokenForRun, controller.signal);
-      } catch (streamErr) {
-        if (streamErr.message === "STREAM_FALLBACK") {
-          await fallbackPostScan(clean, refresh, tokenForRun, controller.signal);
-        } else {
-          throw streamErr;
-        }
-      }
-    } catch (err) {
-      if (err.name !== "AbortError") {
-        setError(
-          err.message?.toUpperCase() || "COULD NOT CONNECT TO SECURITY ENGINE"
-        );
-      }
-    } finally {
-      setLoading(false);
-      if (TURNSTILE_SITE_KEY) {
-        setTurnstileToken("");
-        setTurnstileResetKey((k) => k + 1);
-      }
-    }
-  };
-
+  // Global Cmd+K / Ctrl+K shortcut and outside click for export dropdown
   useEffect(() => {
-    let timerId;
-    if (initialSharedDomain && !TURNSTILE_SITE_KEY) {
-      timerId = setTimeout(() => {
-        runDomainScan(initialSharedDomain, false);
-      }, 0);
-    }
-    return () => {
-      if (timerId) clearTimeout(timerId);
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
+    const onKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if (e.key === "Escape") {
+        setExportMenuOpen(false);
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const onPointerDown = (e) => {
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(e.target)
+      ) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
   }, []);
 
-  const handleScan = (event) => {
-    event.preventDefault();
-    runDomainScan(domain, false);
+  const syncRateLimitHeaders = useCallback((headers) => {
+    if (!headers) return;
+    const limit = headers.get("X-RateLimit-Limit");
+    const remaining = headers.get("X-RateLimit-Remaining");
+    const reset = headers.get("X-RateLimit-Reset");
+    if (remaining !== null) {
+      const nextQuota = {
+        limit: limit ? Number(limit) : DAILY_LIMIT,
+        remaining: Math.max(0, Number(remaining)),
+        resetAt: reset ? Number(reset) : null,
+      };
+      setQuota(nextQuota);
+      saveQuota(nextQuota);
+    }
+  }, []);
+
+  const saveReportToHistory = useCallback((report) => {
+    if (!report?.domain) return;
+    setHistory((prev) => {
+      const filtered = prev.filter((item) => item.domain !== report.domain);
+      const next = [report, ...filtered].slice(0, 10);
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const runScan = useCallback(
+    async (targetInput, refresh = false) => {
+      const cleanDomain = (targetInput ?? domain)
+        .trim()
+        .replace(/^https?:\/\//i, "")
+        .split("/")[0];
+
+      if (!cleanDomain) {
+        setError("Enter a valid domain name (e.g., example.com).");
+        return;
+      }
+
+      if (TURNSTILE_SITE_KEY && !turnstileToken) {
+        setError("Complete Cloudflare Turnstile verification before scanning.");
+        return;
+      }
+
+      if (abortRef.current) {
+        abortRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setDomain(cleanDomain);
+      setLoading(true);
+      setError("");
+      setStreamEvents([
+        {
+          id: "init",
+          step: "Initializing TLS-pinned diagnostic pipeline...",
+          status: "active",
+          ts: Date.now(),
+        },
+      ]);
+
+      try {
+        const url = new URL(`${API_URL}/api/scans/stream`);
+        url.searchParams.set("domain", cleanDomain);
+        url.searchParams.set("refresh", String(refresh));
+        if (turnstileToken) {
+          url.searchParams.set("token", turnstileToken);
+        }
+
+        const resp = await fetch(url.toString(), {
+          method: "GET",
+          signal: controller.signal,
+        });
+
+        syncRateLimitHeaders(resp.headers);
+
+        if (resp.status === 429) {
+          const retryAfter = Number(resp.headers.get("Retry-After")) || 60;
+          setRateLimitWait(retryAfter);
+          const errPayload = await resp.json().catch(() => ({}));
+          throw new Error(
+            errPayload.detail ||
+              `Rate limit exceeded. Retry in ${retryAfter}s. Cached domain lookups remain free.`
+          );
+        }
+
+        if (!resp.ok || !resp.body) {
+          // Fallback to synchronous POST endpoint
+          const postResp = await fetch(`${API_URL}/api/scans`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            body: JSON.stringify({
+              domain: cleanDomain,
+              refresh,
+              turnstile_token: turnstileToken || undefined,
+            }),
+          });
+          syncRateLimitHeaders(postResp.headers);
+          if (postResp.status === 429) {
+            const retryAfter =
+              Number(postResp.headers.get("Retry-After")) || 60;
+            setRateLimitWait(retryAfter);
+            const errPayload = await postResp.json().catch(() => ({}));
+            throw new Error(
+              errPayload.detail ||
+                `Rate limit exceeded. Retry in ${retryAfter}s.`
+            );
+          }
+          const postData = await postResp.json();
+          if (!postResp.ok) {
+            throw new Error(postData.detail || "Diagnostic scan failed.");
+          }
+          setScanResult(postData);
+          saveReportToHistory(postData);
+          setActiveTab("findings");
+          setEngineStatus("online");
+          return;
+        }
+
+        setEngineStatus("online");
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let finalReport = null;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+
+          for (const frame of frames) {
+            const lines = frame.split("\n");
+            let eventType = "message";
+            let dataLine = "";
+            for (const line of lines) {
+              if (line.startsWith("event:")) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLine += line.slice(5).trim();
+              }
+            }
+            if (!dataLine) continue;
+            try {
+              const payload = JSON.parse(dataLine);
+              if (eventType === "progress" || payload.stage || payload.message) {
+                setStreamEvents((prev) => [
+                  ...prev.map((ev) => ({ ...ev, status: "done" })),
+                  {
+                    id: `${prev.length}-${payload.stage || "step"}`,
+                    step:
+                      payload.message ||
+                      payload.step ||
+                      payload.stage ||
+                      "Running check...",
+                    status: "active",
+                    ts: Date.now(),
+                  },
+                ]);
+              } else if (eventType === "complete" || payload.findings) {
+                finalReport = payload.report || payload;
+              } else if (eventType === "error") {
+                throw new Error(payload.detail || payload.message || "Scan failed.");
+              }
+            } catch (parseErr) {
+              if (eventType === "error") throw parseErr;
+            }
+          }
+        }
+
+        if (finalReport) {
+          setScanResult(finalReport);
+          saveReportToHistory(finalReport);
+          setActiveTab("findings");
+          setSeverityFilter("all");
+          setCategoryFilter("all");
+          setComplianceFilter(null);
+          const nextUrl = `${window.location.pathname}?domain=${encodeURIComponent(finalReport.domain)}`;
+          window.history.replaceState({}, "", nextUrl);
+        } else {
+          throw new Error("Stream ended before returning scan report.");
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          setError(err.message || "Unable to complete diagnostic scan.");
+        }
+      } finally {
+        setLoading(false);
+        if (TURNSTILE_SITE_KEY) {
+          setTurnstileToken("");
+          setTurnstileResetKey((k) => k + 1);
+        }
+      }
+    },
+    [domain, turnstileToken, syncRateLimitHeaders, saveReportToHistory]
+  );
+
+  const handleRescan = () => {
+    if (!scanResult?.domain) return;
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
+      // Return to scan bar with domain prefilled so user completes fresh Turnstile challenge
+      setDomain(scanResult.domain);
+      setScanResult(null);
+      setError("Verify Turnstile challenge to run a fresh forced rescan.");
+      return;
+    }
+    runScan(scanResult.domain, true);
   };
 
-  const getSeverityLabel = (finding) => {
-    if (finding.status) return finding.status;
-    if (finding.severity === "critical") return "CRITICAL";
-    if (finding.severity === "warning") return "WARNING";
-    return "SECURE";
-  };
-
-  const getSeveritySymbol = (severity) => {
-    if (severity === "critical") return "✕";
-    if (severity === "warning") return "▲";
-    return "●";
-  };
-
-  const getScoreStatus = (score) => {
-    if (score >= 90) return "SECURE POSTURE";
-    if (score >= 70) return "MODERATE RISK";
-    if (score >= 40) return "ELEVATED RISK";
-    return "HIGH RISK";
-  };
-
-  const resetScan = () => {
+  const handleNewScan = () => {
     setScanResult(null);
-    setCompareMode(false);
     setError("");
-    setRateLimitBanner(null);
-    setDomain("");
-    syncUrlDomain("");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setActiveTab("findings");
+    setSeverityFilter("all");
+    setCategoryFilter("all");
+    setComplianceFilter(null);
+    setSearchQuery("");
+    window.history.replaceState({}, "", window.location.pathname);
   };
 
-  const toggleTelemetry = (key) => {
-    setExpandedTelemetry((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
-  const copySnippet = async (key, text) => {
+  const handleCopyProof = async () => {
+    if (!scanResult?.verification) return;
+    const text = `SEC//SCAN Ed25519 Proof\nDomain: ${scanResult.domain}\nSHA256: ${scanResult.verification.payload_sha256}\nSignature: ${scanResult.verification.signature_b64}`;
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedId(key);
-      setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
-
-  const copyShareLink = async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.href);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 1800);
+      setCopiedState("proof");
+      setTimeout(() => setCopiedState(null), 1800);
     } catch {
       // ignore
     }
   };
 
-  const copySignatureHash = async () => {
-    const hash = scanResult?.verification?.payload_sha256;
-    if (!hash) return;
+  const handleCopyShareLink = async () => {
+    if (!scanResult?.domain) return;
+    const shareUrl = `${window.location.origin}/?domain=${encodeURIComponent(scanResult.domain)}`;
     try {
-      await navigator.clipboard.writeText(hash);
-      setCopiedHash(true);
-      setTimeout(() => setCopiedHash(false), 1800);
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedState("link");
+      setTimeout(() => setCopiedState(null), 1800);
     } catch {
       // ignore
     }
+    setExportMenuOpen(false);
   };
 
-  const toggleCompareDomain = (item) => {
-    setCompareSelection((prev) => {
-      const exists = prev.some((p) => p.domain === item.domain);
-      if (exists) {
-        return prev.filter((p) => p.domain !== item.domain);
-      }
-      if (prev.length >= 2) {
-        return [prev[1], item];
-      }
-      return [...prev, item];
-    });
-  };
-
-  const clearHistory = () => {
-    localStorage.removeItem(HISTORY_KEY);
-    setHistory([]);
-    setCompareSelection([]);
-    setCompareMode(false);
-  };
-
-  const completedCount = pipelineSteps.filter(
-    (s) => s.status === "completed"
-  ).length;
-  const progressPct = Math.round(
-    (completedCount / Math.max(1, pipelineSteps.length)) * 100
-  );
+  const categories = useMemo(() => {
+    if (!scanResult?.findings) return [];
+    return Array.from(new Set(scanResult.findings.map((f) => f.category)));
+  }, [scanResult]);
 
   const filteredFindings = useMemo(() => {
     if (!scanResult?.findings) return [];
     const q = searchQuery.trim().toLowerCase();
-    const fwControls = complianceFilter
-      ? scanResult.compliance_summary?.[complianceFilter]?.controls || []
-      : [];
     return scanResult.findings.filter((f) => {
+      if (severityFilter === "critical" && f.severity !== "critical") {
+        return false;
+      }
+      if (severityFilter === "warning" && f.severity !== "warning") {
+        return false;
+      }
+      if (severityFilter === "info" && !isSecureFinding(f)) {
+        return false;
+      }
       if (categoryFilter !== "all" && f.category !== categoryFilter) {
         return false;
       }
-      if (severityFilter !== "all" && f.severity !== severityFilter) {
-        return false;
-      }
-      if (fwControls.length) {
-        const fControls = f.compliance || [];
-        if (!fControls.some((c) => fwControls.includes(c))) {
-          return false;
-        }
+      if (complianceFilter) {
+        const fw = scanResult.compliance_summary?.[complianceFilter];
+        const controls = fw?.controls || [];
+        const matched = (f.compliance || []).some((c) =>
+          controls.some((prefix) => c.includes(prefix) || prefix.includes(c))
+        );
+        if (!matched) return false;
       }
       if (q) {
-        const hay = `${f.title} ${f.summary} ${
-          f.recommendation || f.remediation || ""
-        }`.toLowerCase();
+        const hay = `${f.id} ${f.title} ${f.summary} ${f.category}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [scanResult, categoryFilter, severityFilter, complianceFilter, searchQuery]);
+  }, [
+    scanResult,
+    severityFilter,
+    categoryFilter,
+    complianceFilter,
+    searchQuery,
+  ]);
 
-  const executiveSummary = useMemo(
-    () => buildExecutiveSummary(scanResult),
+  const waterfallHops = useMemo(
+    () => (scanResult ? buildRedirectWaterfall(scanResult) : []),
     [scanResult]
   );
 
-  const redirectWaterfall = useMemo(
-    () => buildRedirectWaterfall(scanResult),
-    [scanResult]
+  const jumpToFinding = (findingId) => {
+    setActiveTab("findings");
+    setSeverityFilter("all");
+    setCategoryFilter("all");
+    setComplianceFilter(null);
+    setHighlightedFindingId(findingId);
+    setTimeout(() => {
+      const el = document.getElementById(`finding-${findingId}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 80);
+    setTimeout(() => setHighlightedFindingId(null), 2600);
+  };
+
+  // Derive compare pair from current scanResult + selected or latest distinct history item
+  const compareCandidates = useMemo(
+    () =>
+      history.filter(
+        (item) => item?.domain && item.domain !== scanResult?.domain
+      ),
+    [history, scanResult]
   );
 
-  const showWaterfall =
-    redirectWaterfall.length > 0 &&
-    (categoryFilter === "all" || categoryFilter === "transport");
+  const secondaryCompareReport = useMemo(() => {
+    if (!compareCandidates.length) return null;
+    return (
+      compareCandidates.find((c) => c.domain === compareSecondaryDomain) ||
+      compareCandidates[0]
+    );
+  }, [compareCandidates, compareSecondaryDomain]);
 
-  const attackChainsCount = scanResult?.attack_chains?.length || 0;
+  // Derived Telemetry Values
+  const meta = scanResult?.meta || {};
+  const allIps = [...(meta.ipv4 || []), ...(meta.ipv6 || [])];
+  const primaryIp = allIps[0] || "Unresolved";
+  const extraIpCount = Math.max(0, allIps.length - 1);
+  const edgeLabel = meta.cdn_waf?.length ? meta.cdn_waf.join(", ") : "Direct Origin";
+  const isEdgeProtected = Boolean(meta.cdn_waf?.length);
+  const expiryDays = meta.domain_days_until_expiry;
+  const expiryTone =
+    expiryDays === null || expiryDays === undefined
+      ? "muted"
+      : expiryDays <= 14
+        ? "crit"
+        : expiryDays <= 30
+          ? "warn"
+          : "ok";
+
+  const score = scanResult?.score ?? 0;
+  const grade = scanResult ? getLetterGrade(score) : "—";
+  const gradeTone = scanResult ? getGradeTone(grade) : "ok";
+  const drift = scanResult?.drift;
+  const chains = scanResult?.attack_chains || [];
+  const summaryCounts = scanResult?.summary || {
+    critical: 0,
+    warnings: 0,
+    passed: 0,
+    not_checked: 0,
+  };
 
   return (
-    <div className="app">
-      <div className="grid-background"></div>
-      <div className="noise"></div>
-
-      {/* TOP TELEMETRY RAIL */}
-      <header className="navbar">
-        <div className="nav-inner">
-          <div
-            className="brand"
-            onClick={resetScan}
-            style={{ cursor: "pointer" }}
-          >
-            <div className="brand-mark">
-              <span></span>
-              <span></span>
-              <span></span>
-            </div>
-
-            <div>
-              <div className="logo">
-                SEC<span>//</span>SCAN <small className="ver-tag">v4.0</small>
-              </div>
-              <div className="logo-subtitle">
-                CYBER-DIAGNOSTIC COMMAND CENTER
-              </div>
-            </div>
-          </div>
-
-          <div className="header-telemetry">
+    <div className="app-shell">
+      {/* Compact 56px Sticky Top Navigation */}
+      <header className="top-navbar no-print">
+        <div className="navbar-inner">
+          <div className="nav-left">
             <button
               type="button"
-              className="telemetry-pill cmd-trigger no-print"
+              className="brand-btn"
+              onClick={handleNewScan}
+            >
+              <span className="brand-mark" aria-hidden="true">
+                //
+              </span>
+              <span className="brand-name">SEC//SCAN</span>
+              <span className="version-tag">v4.0</span>
+            </button>
+          </div>
+
+          <div className="nav-right">
+            <button
+              type="button"
+              className="nav-action-pill"
               onClick={() => setPaletteOpen(true)}
               title="Open Command Palette (Ctrl+K / Cmd+K)"
             >
-              <span>[ ⌘K ]</span>
+              <span className="kbd-hint">⌘K</span>
+              <span className="hide-sm">Search</span>
             </button>
 
-            <div className={`telemetry-pill status-${engineStatus}`}>
-              <span className="status-pulse"></span>
+            <button
+              type="button"
+              className="nav-action-pill"
+              onClick={() => setVerifyOpen(true)}
+              title="Verify Ed25519 Signed JSON Report"
+            >
+              <span className="verify-check">✓</span>
+              <span>Verify</span>
+            </button>
+
+            <div className={`status-indicator engine-${engineStatus}`}>
+              <span className="pulse-dot" />
               <span>
-                ENGINE:{" "}
                 {engineStatus === "online"
-                  ? "ONLINE"
-                  : engineStatus === "waking"
-                  ? "WAKING..."
-                  : "STANDBY"}
+                  ? "Engine Online"
+                  : engineStatus === "offline"
+                    ? "Engine Unreachable"
+                    : "Waking Engine..."}
               </span>
             </div>
 
             <div
-              className="telemetry-pill quota-pill"
-              title={formatResetTooltip(quota.resetAt)}
+              className={`quota-indicator ${quota.remaining === 0 ? "is-empty" : ""}`}
+              title={formatResetCountdown(quota.resetAt)}
             >
-              <span>
-                QUOTA: {quota.remaining}/{quota.limit} SCANS LEFT
-              </span>
+              <span className="quota-label">Quota</span>
+              <strong className="quota-val">
+                {quota.remaining}/{quota.limit} Left
+              </strong>
             </div>
-
-            <button
-              type="button"
-              className="telemetry-pill cmd-trigger no-print"
-              onClick={() => setVerifyModalOpen(true)}
-              title="Verify Ed25519 Signed JSON Report"
-            >
-              <span>✓ VERIFY REPORT</span>
-            </button>
           </div>
         </div>
       </header>
 
-      <main>
-        {/* HERO COMMAND BAR */}
-        {!scanResult && !loading && !compareMode && (
-          <section className="hero">
-            <div className="section-id">
-              <span>[ 01 ]</span>
-              TARGET RECONNAISSANCE &amp; DIAGNOSTICS
-            </div>
-
-            <div className="hero-grid">
-              <div className="hero-content">
-                <div className="technical-line"></div>
-
-                <h1>
-                  WEBSITE SECURITY
-                  <span>COMMAND CENTER</span>
-                </h1>
-
-                <p className="hero-description">
-                  Zero-TOCTOU passive diagnostics across TLS 1.3 PQC readiness,
-                  HTTP/3, CORS, email spoofing matrices, third-party supply-chain
-                  ASNs, JS bundle secrets, and Ed25519-signed audit proofs.
-                </p>
-
-                <div className="capabilities">
-                  <div className="capability">
-                    <span>01</span>
-                    TRANSPORT, PQC &amp; HTTP/3
-                  </div>
-                  <div className="capability">
-                    <span>02</span>
-                    ATTACK-CHAIN CORRELATION
-                  </div>
-                  <div className="capability">
-                    <span>03</span>
-                    SUPPLY-CHAIN BLAST RADIUS
-                  </div>
-                  <div className="capability">
-                    <span>04</span>
-                    ED25519 SIGNED AUDIT PROOFS
-                  </div>
-                </div>
+      <main className="main-container">
+        {/* HERO / TARGET ENTRY VIEW (when no active scan result) */}
+        {!scanResult && (
+          <section className="hero-section">
+            <div className="hero-card">
+              <div className="hero-badge-row">
+                <span className="hero-eyebrow">
+                  PASSIVE ATTACK SURFACE & CRYPTO DIAGNOSTICS
+                </span>
+                <span className="hero-spec">13 SCORED + PQC + SUPPLY CHAIN</span>
               </div>
 
-              {/* TARGET PANEL */}
-              <div className="target-panel">
-                <div className="panel-corner top-left"></div>
-                <div className="panel-corner top-right"></div>
-                <div className="panel-corner bottom-left"></div>
-                <div className="panel-corner bottom-right"></div>
+              <h1 className="hero-title">
+                Inspect external posture before attackers do.
+              </h1>
+              <p className="hero-subtitle">
+                Non-intrusive TLS/PQC inspection, DNS spoofing matrix, exposed
+                JS secret recon, compound attack-chain correlation, and
+                Ed25519 signed audit proofs.
+              </p>
 
-                <div className="panel-header">
-                  <span>TARGET CONFIGURATION</span>
-                  <span className="panel-id">SYS-04</span>
-                </div>
-
-                <form onSubmit={handleScan}>
-                  <label>TARGET DOMAIN</label>
-
+              <form
+                className="scan-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  runScan(domain, false);
+                }}
+              >
+                <div className="scan-input-row">
                   <div className="input-wrapper">
-                    <span className="input-prefix">&gt;</span>
+                    <span className="input-prefix">https://</span>
                     <input
                       type="text"
+                      className="domain-input"
                       placeholder="example.com"
                       value={domain}
-                      onChange={(event) => setDomain(event.target.value)}
+                      onChange={(e) => setDomain(e.target.value)}
+                      autoFocus
+                      spellCheck={false}
+                      autoCapitalize="none"
                     />
                   </div>
-
-                  <div className="preset-row">
-                    <span>QUICK PRESETS:</span>
-                    {PRESET_TARGETS.map((preset) => (
-                      <button
-                        type="button"
-                        key={preset}
-                        className="preset-chip"
-                        onClick={() => setDomain(preset)}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-
-                  <TurnstileWidget
-                    siteKey={TURNSTILE_SITE_KEY}
-                    resetKey={turnstileResetKey}
-                    onVerify={(tok) => {
-                      setTurnstileToken(tok);
-                      setError("");
-                    }}
-                    onExpire={() => setTurnstileToken("")}
-                    onError={() => {
-                      setTurnstileToken("");
-                      setError("TURNSTILE CHECK FAILED—PLEASE RETRY");
-                    }}
-                  />
-
                   <button
                     type="submit"
-                    className="scan-button"
-                    disabled={Boolean(TURNSTILE_SITE_KEY && !turnstileToken)}
+                    className="primary-scan-btn"
+                    disabled={loading}
                   >
-                    <span>INITIATE SCAN</span>
-                    <span className="button-arrow">→</span>
+                    {loading ? "Scanning Target..." : "Run Audit →"}
                   </button>
-                </form>
-
-                {rateLimitBanner && (
-                  <div className="rate-limit-banner">
-                    <strong>
-                      RATE LIMIT REACHED // RETRY IN {rateLimitBanner.retryAfter}s
-                    </strong>
-                    <span>
-                      Cached domain lookups remain free—select a recent target
-                      below or wait for cooldown.
-                    </span>
-                  </div>
-                )}
-
-                {error && !rateLimitBanner && (
-                  <div className="error-message">
-                    <span>!</span>
-                    {error}
-                  </div>
-                )}
-
-                <div className="panel-footer">
-                  <span>SOCKET-PINNED SSRF GUARD</span>
-                  <span>PASSIVE PUBLIC DATA ONLY</span>
                 </div>
+
+                {TURNSTILE_SITE_KEY && (
+                  <div className="turnstile-row">
+                    <TurnstileWidget
+                      siteKey={TURNSTILE_SITE_KEY}
+                      resetKey={turnstileResetKey}
+                      onVerify={(tok) => setTurnstileToken(tok)}
+                      onExpire={() => setTurnstileToken("")}
+                      onError={() => setTurnstileToken("")}
+                    />
+                  </div>
+                )}
+              </form>
+
+              <div className="preset-row">
+                <span className="preset-label">Quick targets:</span>
+                {PRESET_DOMAINS.map((preset) => (
+                  <button
+                    type="button"
+                    key={preset}
+                    className="preset-chip"
+                    onClick={() => {
+                      setDomain(preset);
+                      if (!TURNSTILE_SITE_KEY || turnstileToken) {
+                        runScan(preset, false);
+                      }
+                    }}
+                  >
+                    {preset}
+                  </button>
+                ))}
               </div>
+
+              {rateLimitWait > 0 && (
+                <div className="alert-banner alert-warning">
+                  <strong>Rate limit reached:</strong> Retry in{" "}
+                  <span className="mono">{rateLimitWait}s</span>. Previously
+                  cached domain lookups remain free without deducting daily
+                  quota.
+                </div>
+              )}
+
+              {error && rateLimitWait === 0 && (
+                <div className="alert-banner alert-error">{error}</div>
+              )}
+
+              {/* Live SSE Progress Terminal */}
+              {loading && streamEvents.length > 0 && (
+                <div className="sse-console">
+                  <div className="sse-console-head">
+                    <span className="sse-dot" />
+                    <span>LIVE DIAGNOSTIC STREAM</span>
+                    <span className="mono">SSE // {domain}</span>
+                  </div>
+                  <ul className="sse-list">
+                    {streamEvents.map((ev) => (
+                      <li key={ev.id} className={`sse-item is-${ev.status}`}>
+                        <span className="sse-marker">
+                          {ev.status === "done" ? "✓" : "›"}
+                        </span>
+                        <span className="sse-step">{ev.step}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
 
-            {/* RECENT SCANS & COMPARE */}
+            {/* Recent Scan History Grid */}
             {history.length > 0 && (
-              <div className="history-panel">
-                <div className="history-header">
-                  <div className="section-id" style={{ marginBottom: 0 }}>
-                    <span>[ 02 ]</span>
-                    RECENT TARGETS ({history.length})
-                  </div>
-
-                  <div className="history-actions">
-                    {compareSelection.length === 2 && (
+              <div className="history-section">
+                <div className="history-head">
+                  <span>Recent Assessments</span>
+                  <span className="history-hint">
+                    Click to reopen · Instant cached restore
+                  </span>
+                </div>
+                <div className="history-grid">
+                  {history.slice(0, 6).map((item) => {
+                    const g = getLetterGrade(item.score);
+                    const tone = getGradeTone(g);
+                    return (
                       <button
                         type="button"
-                        className="action-btn accent"
-                        onClick={() => setCompareMode(true)}
-                      >
-                        COMPARE SELECTED (2) →
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="action-btn"
-                      onClick={clearHistory}
-                    >
-                      CLEAR HISTORY
-                    </button>
-                  </div>
-                </div>
-
-                <div className="history-grid">
-                  {history.map((item) => {
-                    const isSelected = compareSelection.some(
-                      (c) => c.domain === item.domain
-                    );
-                    return (
-                      <div
-                        className={`history-card ${isSelected ? "selected" : ""}`}
                         key={item.domain}
+                        className="history-card"
+                        onClick={() => {
+                          setScanResult(item);
+                          setDomain(item.domain);
+                          setActiveTab("findings");
+                        }}
                       >
-                        <div
-                          className="history-card-main"
-                          onClick={() => {
-                            setDomain(item.domain);
-                            finalizeResult(item);
-                          }}
-                        >
-                          <div className="history-domain">{item.domain}</div>
-                          <div className="history-meta">
-                            <span>
-                              {getLetterGrade(item.score)} · {item.score}/100
-                            </span>
-                            <span>
-                              {item.summary?.critical ?? 0}C /{" "}
-                              {item.summary?.warnings ?? 0}W
-                            </span>
-                          </div>
+                        <div className="history-card-top">
+                          <span className="history-domain">{item.domain}</span>
+                          <span className={`grade-chip tone-${tone}`}>
+                            {g} · {item.score}
+                          </span>
                         </div>
-
-                        <button
-                          type="button"
-                          className={`compare-toggle ${isSelected ? "active" : ""}`}
-                          onClick={() => toggleCompareDomain(item)}
-                        >
-                          {isSelected ? "SELECTED ✓" : "+ COMPARE"}
-                        </button>
-                      </div>
+                        <div className="history-card-meta">
+                          <span>
+                            {item.summary?.critical || 0} crit ·{" "}
+                            {item.summary?.warnings || 0} warn
+                          </span>
+                          <span>
+                            {item.meta?.tls_version || "TLS"}
+                          </span>
+                        </div>
+                      </button>
                     );
                   })}
                 </div>
               </div>
             )}
-
-            <div className="hero-footer">
-              <div>
-                <span className="footer-marker">●</span>
-                ZERO-TOCTOU IP PINNING
-              </div>
-              <div>
-                <span className="footer-marker">●</span>
-                LIVE SSE TELEMETRY STREAM
-              </div>
-              <div>
-                <span className="footer-marker">●</span>
-                ED25519 CRYPTOGRAPHIC PROOFS
-              </div>
-            </div>
           </section>
         )}
 
-        {/* LOADING TERMINAL DRAWER */}
-        {loading && (
-          <section className="loading-section">
-            <div className="scan-console">
-              <div className="console-header">
-                <div>
-                  <span className="console-id">SCAN_PROCESS</span>
-                  <span className="console-divider">//</span>
-                  <span>ACTIVE</span>
-                </div>
-
-                <div className="live-indicator">
-                  <span></span>
-                  LIVE STREAM
-                </div>
-              </div>
-
-              <div className="console-target">
-                <span>TARGET</span>
-                <strong>{domain}</strong>
-              </div>
-
-              <div className="scan-steps">
-                <div className="initializing">
-                  &gt; EXECUTING CONCURRENT SECURITY DIAGNOSTICS
-                </div>
-
-                {pipelineSteps.map((step) => {
-                  const isCompleted = step.status === "completed";
-                  const isActive = step.status === "active";
-
-                  return (
-                    <div
-                      className={`scan-step ${isCompleted ? "completed" : ""} ${
-                        isActive ? "active" : ""
-                      }`}
-                      key={step.id}
-                    >
-                      <div className="step-indicator">
-                        {isCompleted ? "✓" : isActive ? "●" : "○"}
-                      </div>
-
-                      <span>{step.label}</span>
-
-                      <span className="step-status">
-                        {isCompleted
-                          ? step.latencyMs != null
-                            ? `${step.latencyMs}ms`
-                            : "COMPLETE"
-                          : isActive
-                          ? "SCANNING"
-                          : "WAITING"}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="scan-progress">
-                <div className="progress-header">
-                  <span>SCAN PROGRESS</span>
-                  <span>{progressPct}%</span>
-                </div>
-
-                <div className="progress-bar">
-                  <div
-                    className="progress-fill"
-                    style={{ width: `${progressPct}%` }}
-                  ></div>
-                </div>
-              </div>
-
-              <div className="console-footer">
-                &gt; SECURITY ENGINE STREAMING TELEMETRY...
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* COMPARE MODE */}
-        {compareMode && compareSelection.length === 2 && (
-          <CompareView
-            items={compareSelection}
-            onBack={() => setCompareMode(false)}
-            onOpenReport={(item) => finalizeResult(item)}
-          />
-        )}
-
-        {/* RESULTS */}
-        {scanResult && !loading && !compareMode && (
-          <section className="results">
-            {/* RESULTS HEADER & ACTION BAR */}
-            <div className="results-top">
-              <div>
-                <div className="section-id">
-                  <span>[ 02 ]</span>
-                  SECURITY ASSESSMENT
-                </div>
-
-                <h2>
-                  ASSESSMENT
-                  <span>COMPLETE</span>
-                </h2>
-
-                <p className="result-domain">
-                  TARGET // {scanResult.domain}
-                  {scanResult.meta?.cached ? " (CACHED)" : ""}
-                  {scanResult.meta?.duration_ms
-                    ? ` · ${scanResult.meta.duration_ms}ms`
-                    : ""}
-                </p>
-              </div>
-
-              <div className="results-actions no-print">
-                {!TURNSTILE_SITE_KEY && (
-                  <button
-                    type="button"
-                    className="action-btn"
-                    onClick={() => runDomainScan(scanResult.domain, true)}
-                  >
-                    ↻ RESCAN
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => setBadgeModalOpen(true)}
-                >
-                  &lt;/&gt; BADGE
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => setCiModalOpen(true)}
-                >
-                  ⚙ CI/CD GATE
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => downloadHardeningPack(scanResult)}
-                >
-                  ⬇ HARDENING PACK
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={copyShareLink}
-                >
-                  {copiedLink ? "LINK COPIED ✓" : "COPY LINK"}
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => downloadJsonReport(scanResult)}
-                >
-                  JSON
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => downloadMarkdownReport(scanResult)}
-                >
-                  MARKDOWN
-                </button>
-                <button
-                  type="button"
-                  className="action-btn"
-                  onClick={() => window.print()}
-                >
-                  PRINT / PDF
-                </button>
-                <button className="new-scan-button" onClick={resetScan}>
-                  NEW SCAN →
-                </button>
-              </div>
-            </div>
-
-            {rateLimitBanner && (
-              <div className="rate-limit-banner" style={{ marginBottom: 22 }}>
-                <strong>
-                  RATE LIMIT REACHED // RETRY IN {rateLimitBanner.retryAfter}s
-                </strong>
-                <span>
-                  Cached domain lookups remain free—wait for the cooldown before
-                  running an uncached scan.
-                </span>
-              </div>
-            )}
-
-            {scanResult.drift?.new_regressions?.length > 0 && (
-              <div className="regression-banner">
-                <strong>
-                  REGRESSION ALERT // {scanResult.drift.new_regressions.length} NEW
-                  ISSUE(S) SINCE LAST SCAN
-                </strong>
-                <span>
-                  New regressions:{" "}
-                  {scanResult.drift.new_regressions.join(", ").toUpperCase()}
-                  {scanResult.drift.resolved_findings?.length > 0
-                    ? ` · Resolved: ${scanResult.drift.resolved_findings
-                        .join(", ")
-                        .toUpperCase()}`
-                    : ""}
-                </span>
-              </div>
-            )}
-
-            {/* 3-COLUMN BENTO EXECUTIVE POSTURE DASHBOARD */}
-            <div className="bento-grid">
-              {/* CARD A: SCORE, GRADE & DRIFT */}
-              <div className="tactical-panel bento-card">
-                <div className="panel-header">
-                  <span>SCORE, GRADE &amp; DRIFT</span>
-                  <span className="panel-id">SCORE-01</span>
-                </div>
-
-                <div className="score-display score-with-grade">
-                  <div>
-                    <div className="score-number-row">
-                      <div className="score-number">
-                        {scanResult.score}
-                        <span>/100</span>
-                      </div>
-
-                      {scanResult.drift?.previous_score !== null &&
-                        scanResult.drift?.previous_score !== undefined && (
-                          <span
-                            className={`delta-badge ${
-                              scanResult.drift.score_delta >= 0
-                                ? "delta-up"
-                                : "delta-down"
-                            }`}
-                          >
-                            {scanResult.drift.score_delta >= 0
-                              ? `+${scanResult.drift.score_delta}`
-                              : scanResult.drift.score_delta}{" "}
-                            PTS
-                          </span>
-                        )}
-                    </div>
-
-                    <div className="score-status">
-                      <span className="status-square"></span>
-                      {getScoreStatus(scanResult.score)}
-                    </div>
-                  </div>
-
-                  <div className="grade-spark-col">
-                    {(() => {
-                      const grade = getLetterGrade(scanResult.score);
-                      return (
-                        <div className={`grade-badge ${getGradeTone(grade)}`}>
-                          <span>GRADE</span>
-                          <strong>{grade}</strong>
-                        </div>
-                      );
-                    })()}
-                    <DriftSparkline sparkline={scanResult.drift?.sparkline} />
-                  </div>
-                </div>
-
-                <div className="score-meter">
-                  <div className="meter-track">
-                    <div
-                      className="meter-fill"
-                      style={{ width: `${scanResult.score}%` }}
-                    ></div>
-                  </div>
-                  <div className="meter-labels">
-                    <span>0</span>
-                    <span>25</span>
-                    <span>50</span>
-                    <span>75</span>
-                    <span>100</span>
-                  </div>
-                </div>
-
-                {executiveSummary && (
-                  <div className="executive-summary">
-                    <span className="data-label">EXECUTIVE SUMMARY</span>
-                    <p>{executiveSummary}</p>
-                  </div>
-                )}
-              </div>
-
-              {/* CARD B: INFRASTRUCTURE & CRYPTO POSTURE */}
-              <div className="tactical-panel bento-card">
-                <div className="panel-header">
-                  <span>INFRASTRUCTURE &amp; CRYPTO</span>
-                  <span className="panel-id">INFRA-02</span>
-                </div>
-
-                <div className="infra-rows">
-                  <div className="infra-row">
-                    <span>ORIGIN IP</span>
-                    <strong>
-                      {scanResult.meta?.ipv4?.[0] ||
-                        scanResult.meta?.ipv6?.[0] ||
-                        "N/A"}
-                    </strong>
-                  </div>
-                  <div className="infra-row">
-                    <span>ASN / PROVIDER</span>
-                    <strong>
-                      {scanResult.meta?.asn
-                        ? `AS${scanResult.meta.asn} · ${
-                            scanResult.meta.asn_org || "Unknown"
-                          }`
-                        : "UNAVAILABLE"}
-                    </strong>
-                  </div>
-                  <div className="infra-row">
-                    <span>EDGE / STACK</span>
-                    <strong>
-                      {[
-                        ...(scanResult.meta?.cdn_waf || []),
-                        ...(scanResult.meta?.frameworks || []),
-                      ].join(", ") || "DIRECT ORIGIN"}
-                    </strong>
-                  </div>
-                  <div className="infra-row">
-                    <span>TLS / EXPIRY</span>
-                    <strong>
-                      {scanResult.meta?.tls_version || "N/A"}
-                      {scanResult.meta?.domain_days_until_expiry != null
-                        ? ` · REG ${scanResult.meta.domain_days_until_expiry}D`
-                        : ""}
-                    </strong>
-                  </div>
-                </div>
-
-                <div className="crypto-pills">
-                  <span
-                    className={`crypto-pill ${
-                      scanResult.meta?.pqc_ready ? "pill-ok" : "pill-muted"
-                    }`}
-                  >
-                    {scanResult.meta?.pqc_ready
-                      ? `PQC READY (${scanResult.meta.pqc_group || "MLKEM"})`
-                      : "CLASSICAL ONLY"}
+        {/* EXECUTIVE REPORT WORKSPACE */}
+        {scanResult && (
+          <section className="workspace">
+            {/* Unified Assessment Header Bar */}
+            <div className="assessment-header">
+              <div className="assessment-left">
+                <div className="assessment-badges">
+                  <span className="complete-pill">
+                    <span className="complete-dot" />
+                    ASSESSMENT COMPLETE
                   </span>
-
-                  <span
-                    className={`crypto-pill ${
-                      scanResult.meta?.http3_supported ? "pill-ok" : "pill-muted"
-                    }`}
-                  >
-                    {scanResult.meta?.http3_supported ? "HTTP/3 QUIC" : "HTTP/2"}
+                  <span className="duration-pill">
+                    {formatDuration(meta.duration_ms)}
                   </span>
-
-                  {scanResult.verification?.payload_sha256 && (
+                  {meta.cached && <span className="cached-pill">CACHED</span>}
+                  {scanResult.verification?.signature_b64 && (
                     <button
                       type="button"
-                      className="crypto-pill pill-ok clickable"
-                      onClick={copySignatureHash}
-                      title={`Ed25519 SHA-256: ${scanResult.verification.payload_sha256}`}
+                      className="proof-pill"
+                      onClick={handleCopyProof}
+                      title="Click to copy Ed25519 signature proof"
                     >
-                      {copiedHash ? "HASH COPIED ✓" : "SIGNED PROOF ✓"}
+                      {copiedState === "proof"
+                        ? "PROOF COPIED ✓"
+                        : "SIGNED PROOF ✓"}
                     </button>
+                  )}
+                </div>
+
+                <h1 className="target-domain-title">{scanResult.domain}</h1>
+              </div>
+
+              <div className="assessment-actions no-print">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={handleRescan}
+                  disabled={loading}
+                >
+                  ↻ {loading ? "Scanning..." : "Rescan"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleNewScan}
+                >
+                  New Scan
+                </button>
+
+                <div className="export-dropdown" ref={exportMenuRef}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setExportMenuOpen((v) => !v)}
+                    aria-expanded={exportMenuOpen}
+                  >
+                    Export ▾
+                  </button>
+
+                  {exportMenuOpen && (
+                    <div className="export-menu">
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={handleCopyShareLink}
+                      >
+                        {copiedState === "link"
+                          ? "Link Copied ✓"
+                          : "Copy Report Link"}
+                      </button>
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          setBadgeOpen(true);
+                          setExportMenuOpen(false);
+                        }}
+                      >
+                        Embed SVG Badge
+                      </button>
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          setCiGateOpen(true);
+                          setExportMenuOpen(false);
+                        }}
+                      >
+                        CI/CD Gate Workflow
+                      </button>
+                      <div className="export-divider" />
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          downloadHardeningPack(scanResult);
+                          setExportMenuOpen(false);
+                        }}
+                      >
+                        Hardening Pack (.conf)
+                      </button>
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          downloadJsonReport(scanResult);
+                          setExportMenuOpen(false);
+                        }}
+                      >
+                        Download Signed JSON
+                      </button>
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          downloadMarkdownReport(scanResult);
+                          setExportMenuOpen(false);
+                        }}
+                      >
+                        Download Markdown
+                      </button>
+                      <button
+                        type="button"
+                        className="export-item"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          window.print();
+                        }}
+                      >
+                        Print / Save PDF
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {rateLimitWait > 0 && (
+              <div className="alert-banner alert-warning">
+                <strong>Rate limit reached:</strong> Retry in{" "}
+                <span className="mono">{rateLimitWait}s</span>. Cached lookups
+                remain free.
+              </div>
+            )}
+
+            {error && (
+              <div className="alert-banner alert-error">{error}</div>
+            )}
+
+            {/* Compact 5-Cell Infrastructure Telemetry Strip */}
+            <div className="telemetry-strip">
+              <div className="telemetry-cell">
+                <span className="cell-label">IP ADDRESS</span>
+                <div className="cell-value-row">
+                  <span className="cell-value mono">{primaryIp}</span>
+                  {extraIpCount > 0 && (
+                    <span
+                      className="cell-micro-badge"
+                      title={allIps.join("\n")}
+                    >
+                      +{extraIpCount}
+                    </span>
                   )}
                 </div>
               </div>
 
-              {/* CARD C: THREAT COUNTERS & COMPLIANCE READINESS */}
-              <div className="tactical-panel bento-card">
-                <div className="panel-header">
-                  <span>THREATS &amp; COMPLIANCE</span>
-                  <span className="panel-id">COMP-03</span>
+              <div className="telemetry-cell">
+                <span className="cell-label">TRANSPORT</span>
+                <div className="cell-value-row">
+                  <span className="cell-value mono">
+                    {meta.tls_version || "None"}
+                  </span>
+                  {meta.http3_supported && (
+                    <span className="cell-micro-badge badge-emerald">HTTP/3</span>
+                  )}
+                  {meta.pqc_ready && (
+                    <span
+                      className="cell-micro-badge badge-cyan"
+                      title={meta.pqc_group || "Post-Quantum KEM Supported"}
+                    >
+                      PQC READY
+                    </span>
+                  )}
                 </div>
+              </div>
 
-                <div className="bento-counters">
-                  <div className="bento-counter critical-item">
-                    <span className="summary-number">
-                      {String(scanResult.summary.critical).padStart(2, "0")}
-                    </span>
-                    <span className="summary-label">CRITICAL</span>
-                  </div>
-                  <div className="bento-counter warning-item">
-                    <span className="summary-number">
-                      {String(scanResult.summary.warnings).padStart(2, "0")}
-                    </span>
-                    <span className="summary-label">WARNINGS</span>
-                  </div>
-                  <div className="bento-counter passed-item">
-                    <span className="summary-number">
-                      {String(scanResult.summary.passed).padStart(2, "0")}
-                    </span>
-                    <span className="summary-label">SECURE</span>
-                  </div>
-                  <div className="bento-counter muted-item">
-                    <span className="summary-number">
-                      {String(scanResult.summary.not_checked ?? 0).padStart(
-                        2,
-                        "0"
-                      )}
-                    </span>
-                    <span className="summary-label">INFO</span>
-                  </div>
+              <div className="telemetry-cell">
+                <span className="cell-label">EDGE / WAF</span>
+                <div className="cell-value-row">
+                  <span
+                    className={`status-dot-sm ${isEdgeProtected ? "is-emerald" : "is-zinc"}`}
+                  />
+                  <span className="cell-value truncate" title={edgeLabel}>
+                    {edgeLabel}
+                  </span>
                 </div>
+              </div>
 
-                <ComplianceStrip
-                  complianceSummary={scanResult.compliance_summary}
-                  activeFramework={complianceFilter}
-                  onSelectFramework={(fw) => {
-                    setComplianceFilter(fw);
-                    setActiveTab("findings");
-                  }}
-                />
+              <div className="telemetry-cell">
+                <span className="cell-label">REGISTRAR & ASN</span>
+                <div className="cell-value-row">
+                  <span
+                    className="cell-value truncate"
+                    title={`${meta.registrar || "Unknown"} · ${meta.asn_org || ""}`}
+                  >
+                    {meta.registrar || "Redacted"}
+                  </span>
+                  {meta.asn && (
+                    <span
+                      className="cell-micro-badge"
+                      title={meta.asn_org || `AS${meta.asn}`}
+                    >
+                      AS{meta.asn}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="telemetry-cell">
+                <span className="cell-label">DOMAIN EXPIRY</span>
+                <div className="cell-value-row">
+                  <span className={`cell-value mono tone-${expiryTone}`}>
+                    {expiryDays !== null && expiryDays !== undefined
+                      ? `${expiryDays} DAYS`
+                      : "UNAVAILABLE"}
+                  </span>
+                </div>
               </div>
             </div>
 
-            {/* SEGMENTED VIEW SWITCHER */}
-            <div className="view-switcher no-print">
-              <button
-                type="button"
-                className={`switch-tab ${activeTab === "findings" ? "active" : ""}`}
-                onClick={() => setActiveTab("findings")}
-              >
-                [ FINDINGS ({scanResult.findings.length}) ]
-              </button>
-              <button
-                type="button"
-                className={`switch-tab ${activeTab === "chains" ? "active" : ""}`}
-                onClick={() => setActiveTab("chains")}
-              >
-                [ ATTACK CHAINS ({attackChainsCount}) ]
-              </button>
-              <button
-                type="button"
-                className={`switch-tab ${activeTab === "topology" ? "active" : ""}`}
-                onClick={() => setActiveTab("topology")}
-              >
-                [ TOPOLOGY &amp; SUPPLY CHAIN ]
-              </button>
-              {history.length >= 2 && (
+            {/* Balanced 3-Column Bento Grid (5 / 4 / 3) */}
+            <div className="bento-grid">
+              {/* Col 1 (5/12): Security Score & Grade */}
+              <div className="bento-card bento-score">
+                <div className="bento-card-head">
+                  <span className="bento-card-title">SECURITY SCORE & GRADE</span>
+                  <div className="drift-cluster">
+                    {drift && drift.score_delta !== null ? (
+                      <span
+                        className={`drift-pill ${
+                          drift.score_delta > 0
+                            ? "drift-up"
+                            : drift.score_delta < 0
+                              ? "drift-down"
+                              : "drift-flat"
+                        }`}
+                      >
+                        {drift.score_delta > 0
+                          ? `+${drift.score_delta} PTS`
+                          : `${drift.score_delta} PTS`}
+                      </span>
+                    ) : (
+                      <span className="drift-pill drift-flat">FIRST SCAN</span>
+                    )}
+                    {drift?.sparkline?.length > 1 && (
+                      <DriftSparkline sparkline={drift.sparkline} />
+                    )}
+                  </div>
+                </div>
+
+                <div className="score-hero-row">
+                  <div className="score-number-wrap">
+                    <span className="score-big mono">{score}</span>
+                    <span className="score-denom mono">/ 100</span>
+                  </div>
+                  <div className={`grade-badge tone-${gradeTone}`}>
+                    GRADE {grade}
+                  </div>
+                </div>
+
+                <div className="score-progress-track">
+                  <div
+                    className={`score-progress-fill tone-${gradeTone}`}
+                    style={{ width: `${Math.min(100, Math.max(0, score))}%` }}
+                  />
+                </div>
+
+                {drift?.new_regressions?.length > 0 && (
+                  <div className="regression-note">
+                    {drift.new_regressions.length} new regression(s) since last
+                    snapshot
+                  </div>
+                )}
+
+                <div className="exec-summary-box">
+                  <span className="exec-label">EXECUTIVE SUMMARY</span>
+                  <p className="exec-text">
+                    {buildExecutiveSummary(scanResult)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Col 2 (4/12): Threat Breakdown & Attack Chains */}
+              <div className="bento-card bento-threats">
+                <div className="bento-card-head">
+                  <span className="bento-card-title">THREAT BREAKDOWN</span>
+                  <span className="bento-card-hint">
+                    {(scanResult.findings || []).length} TOTAL CHECKS
+                  </span>
+                </div>
+
+                <div className="threat-grid-2x2">
+                  <button
+                    type="button"
+                    className="threat-tile tile-crit"
+                    onClick={() => {
+                      setActiveTab("findings");
+                      setSeverityFilter("critical");
+                    }}
+                  >
+                    <span className="tile-num mono">
+                      {String(summaryCounts.critical || 0).padStart(2, "0")}
+                    </span>
+                    <span className="tile-lbl">CRITICAL</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="threat-tile tile-warn"
+                    onClick={() => {
+                      setActiveTab("findings");
+                      setSeverityFilter("warning");
+                    }}
+                  >
+                    <span className="tile-num mono">
+                      {String(summaryCounts.warnings || 0).padStart(2, "0")}
+                    </span>
+                    <span className="tile-lbl">WARNINGS</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="threat-tile tile-ok"
+                    onClick={() => {
+                      setActiveTab("findings");
+                      setSeverityFilter("info");
+                    }}
+                  >
+                    <span className="tile-num mono">
+                      {String(summaryCounts.passed || 0).padStart(2, "0")}
+                    </span>
+                    <span className="tile-lbl">SECURE</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="threat-tile tile-info"
+                    onClick={() => {
+                      setActiveTab("findings");
+                      setSeverityFilter("all");
+                    }}
+                  >
+                    <span className="tile-num mono">
+                      {String(summaryCounts.not_checked || 0).padStart(2, "0")}
+                    </span>
+                    <span className="tile-lbl">INFO</span>
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  className="switch-tab"
-                  onClick={() => {
-                    const second =
-                      history.find((h) => h.domain !== scanResult.domain) ||
-                      history[1];
-                    setCompareSelection([scanResult, second]);
-                    setCompareMode(true);
-                  }}
+                  className={`chains-callout ${chains.length > 0 ? "has-chains" : "no-chains"}`}
+                  onClick={() => setActiveTab("chains")}
                 >
-                  [ COMPARE DIFF ]
+                  <div className="chains-callout-top">
+                    <span className="chains-callout-badge">
+                      {chains.length > 0
+                        ? `${chains.length} EXPLOIT CHAIN${chains.length > 1 ? "S" : ""} DETECTED`
+                        : "NO CRITICAL CHAINS"}
+                    </span>
+                    <span className="chains-callout-link">Inspect →</span>
+                  </div>
+                  <p className="chains-callout-desc">
+                    {chains.length > 0
+                      ? chains[0].title
+                      : "No multi-weakness exploit paths correlated across DNS, TLS, and headers."}
+                  </p>
                 </button>
-              )}
-            </div>
+              </div>
 
-            {/* TAB 2: COMPOUND ATTACK CHAINS */}
-            {activeTab === "chains" && (
-              <AttackChainsView
-                chains={scanResult.attack_chains}
-                findings={scanResult.findings}
-                onJumpToFinding={(fid) => {
-                  setActiveTab("findings");
-                  setCategoryFilter("all");
-                  setSeverityFilter("all");
-                  setComplianceFilter(null);
-                  setSearchQuery(fid);
+              {/* Col 3 (3/12): Compliance Readiness */}
+              <ComplianceStrip
+                complianceSummary={scanResult.compliance_summary}
+                activeFramework={complianceFilter}
+                onSelectFramework={(fw) => {
+                  setComplianceFilter(fw);
+                  if (fw) setActiveTab("findings");
                 }}
               />
-            )}
+            </div>
 
-            {/* TAB 3: ATTACK SURFACE TOPOLOGY & SUPPLY CHAIN */}
-            {activeTab === "topology" && (
-              <div>
-                <AttackSurfaceMap scanResult={scanResult} defaultOpen={true} />
-                <SupplyChainPanel supplyChain={scanResult.supply_chain} />
-              </div>
-            )}
+            {/* Sharp Segmented Navigation Tabs */}
+            <nav className="workspace-tabs no-print" aria-label="Report Views">
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "findings" ? "active" : ""}`}
+                onClick={() => setActiveTab("findings")}
+              >
+                <span>Findings</span>
+                <span className="tab-count">
+                  {(scanResult.findings || []).length}
+                </span>
+              </button>
 
-            {/* TAB 1: FINDINGS EXPLORER */}
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "chains" ? "active" : ""}`}
+                onClick={() => setActiveTab("chains")}
+              >
+                <span>Attack Chains</span>
+                <span
+                  className={`tab-count ${chains.length > 0 ? "is-warn" : ""}`}
+                >
+                  {chains.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "topology" ? "active" : ""}`}
+                onClick={() => setActiveTab("topology")}
+              >
+                <span>Topology & Supply Chain</span>
+              </button>
+
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "waterfall" ? "active" : ""}`}
+                onClick={() => setActiveTab("waterfall")}
+              >
+                <span>Redirect Waterfall</span>
+              </button>
+
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === "compare" ? "active" : ""}`}
+                onClick={() => setActiveTab("compare")}
+              >
+                <span>Compare Domains</span>
+              </button>
+            </nav>
+
+            {/* TAB 1: FINDINGS WORKSPACE */}
             {activeTab === "findings" && (
-              <>
-                {scanResult.categories && (
-                  <div className="category-grid" style={{ marginTop: 0 }}>
-                    {Object.entries(scanResult.categories).map(([key, cat]) => (
+              <div className="tab-panel">
+                <div className="findings-controls no-print">
+                  <div className="filter-group">
+                    {Object.entries(SEVERITY_LABELS).map(([key, label]) => (
                       <button
                         type="button"
                         key={key}
-                        className={`category-card ${
-                          categoryFilter === key ? "active" : ""
-                        }`}
-                        onClick={() =>
-                          setCategoryFilter((prev) =>
-                            prev === key ? "all" : key
-                          )
-                        }
+                        className={`filter-pill ${severityFilter === key ? "active" : ""}`}
+                        onClick={() => setSeverityFilter(key)}
                       >
-                        <div className="cat-top">
-                          <span>{cat.label}</span>
-                          <strong>
-                            {cat.score !== null ? `${cat.score}%` : "INFO"}
-                          </strong>
-                        </div>
-                        <div className="cat-bar">
-                          <div
-                            className="cat-bar-fill"
-                            style={{
-                              width: `${cat.score !== null ? cat.score : 100}%`,
-                            }}
-                          ></div>
-                        </div>
-                        <div className="cat-counts">
-                          <span>{cat.critical} CRIT</span>
-                          <span>{cat.warnings} WARN</span>
-                          <span>{cat.passed} PASS</span>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {showWaterfall && (
-                  <div className="waterfall-panel">
-                    <div
-                      className="panel-header"
-                      style={{ marginBottom: 14, paddingBottom: 12 }}
-                    >
-                      <span>TRANSPORT REDIRECT WATERFALL</span>
-                      <span className="panel-id">HTTP → HTTPS</span>
-                    </div>
-
-                    <div className="waterfall-chain">
-                      {redirectWaterfall.map((hop, idx) => (
-                        <div
-                          className="waterfall-step"
-                          key={`${hop.url}-${idx}`}
-                        >
-                          <div className={`waterfall-node ${hop.tone}`}>
-                            <span className="hop-url">{hop.url}</span>
-                            <span className={`hop-badge ${hop.tone}`}>
-                              [{hop.statusCode}
-                              {hop.latencyMs !== null
-                                ? ` • ${hop.latencyMs}ms`
-                                : ""}
-                              ]
-                            </span>
-                          </div>
-                          {idx < redirectWaterfall.length - 1 && (
-                            <span className="waterfall-arrow">➔</span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="findings-section-header">
-                  <div>
-                    <div className="section-id">
-                      <span>[ 03 ]</span>
-                      ANALYSIS RESULTS
-                    </div>
-                    <h2>SECURITY FINDINGS</h2>
-                  </div>
-
-                  <div className="findings-count">
-                    <span>
-                      {String(filteredFindings.length).padStart(2, "0")}
-                    </span>
-                    DISPLAYED / {scanResult.findings.length} TOTAL
-                  </div>
-                </div>
-
-                {/* FILTER BAR */}
-                <div className="filter-bar no-print">
-                  <div className="filter-pills">
-                    {CATEGORY_TABS.map((tab) => (
-                      <button
-                        type="button"
-                        key={tab.id}
-                        className={`filter-pill ${
-                          categoryFilter === tab.id ? "active" : ""
-                        }`}
-                        onClick={() => setCategoryFilter(tab.id)}
-                      >
-                        {tab.label}
+                        {label}
                       </button>
                     ))}
                   </div>
 
                   <div className="filter-right">
-                    <div className="filter-pills">
-                      {SEVERITY_FILTERS.map((sev) => (
-                        <button
-                          type="button"
-                          key={sev.id}
-                          className={`filter-pill sev-${sev.id} ${
-                            severityFilter === sev.id ? "active" : ""
-                          }`}
-                          onClick={() => setSeverityFilter(sev.id)}
-                        >
-                          {sev.label}
-                        </button>
+                    <select
+                      className="cat-select"
+                      value={categoryFilter}
+                      onChange={(e) => setCategoryFilter(e.target.value)}
+                      aria-label="Filter by category"
+                    >
+                      <option value="all">All Categories</option>
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
                       ))}
-                    </div>
+                    </select>
 
                     <input
-                      type="text"
-                      className="filter-search"
-                      placeholder="FILTER FINDINGS..."
+                      type="search"
+                      className="findings-search"
+                      placeholder="Filter checks..."
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                     />
                   </div>
                 </div>
 
-                {/* FINDINGS */}
-                <div className="findings-list">
-                  {filteredFindings.length === 0 && (
-                    <div className="empty-filter-state">
-                      NO FINDINGS MATCH CURRENT FILTER CRITERIA.
-                    </div>
-                  )}
+                {complianceFilter && (
+                  <div className="active-filter-bar">
+                    <span>
+                      Filtered by compliance framework:{" "}
+                      <strong>
+                        {scanResult.compliance_summary?.[complianceFilter]
+                          ?.label || complianceFilter}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="clear-filter-btn"
+                      onClick={() => setComplianceFilter(null)}
+                    >
+                      Clear filter ✕
+                    </button>
+                  </div>
+                )}
 
-                  {filteredFindings.map((finding, index) => {
-                    const fKey = `${finding.id || finding.title}-${index}`;
-                    const isExpanded = !!expandedTelemetry[fKey];
-                    const presets = getRemediationPresets(finding);
-                    const selectedStackId =
-                      activeStackTab[fKey] || presets[0]?.id || "default";
-                    const activePreset =
-                      presets.find((p) => p.id === selectedStackId) || presets[0];
-                    const telemetryObj =
-                      finding.raw_telemetry || finding.evidence;
-
-                    return (
-                      <article
-                        className={`finding-card ${finding.severity}`}
-                        key={fKey}
-                      >
-                        <div className="finding-index">
-                          {String(index + 1).padStart(2, "0")}
-                        </div>
-
-                        <div className="finding-main">
-                          <div className="finding-top">
-                            <div className="finding-title">
-                              <span
-                                className={`severity-symbol ${finding.severity}`}
-                              >
-                                {getSeveritySymbol(finding.severity)}
-                              </span>
-
-                              <div>
-                                <h3>{finding.title}</h3>
-                                <span className="finding-code">
-                                  {(finding.category || "security")
-                                    .replace("_", " ")
-                                    .toUpperCase()}{" "}
-                                  // {(finding.id || "CHECK").toUpperCase()}
-                                  {finding.compliance?.length
-                                    ? ` · ${finding.compliance.join(" · ")}`
-                                    : ""}
-                                </span>
-                              </div>
-                            </div>
-
-                            <div className={`severity-badge ${finding.severity}`}>
-                              <span></span>
-                              {getSeverityLabel(finding)}
-                            </div>
-                          </div>
-
-                          <div className="finding-summary-box">
-                            <span className="data-label">ANALYSIS</span>
-                            <p>{finding.summary}</p>
-                          </div>
-
-                          <div className="finding-details">
-                            <div className="detail-block">
-                              <div className="detail-header">
-                                <span>01</span>
-                                WHY IT MATTERS
-                              </div>
-                              <p>{finding.why_it_matters}</p>
-                            </div>
-
-                            <div className="detail-block recommendation">
-                              <div className="detail-header">
-                                <span>02</span>
-                                RECOMMENDED ACTION
-                              </div>
-                              <p>
-                                {finding.remediation || finding.recommendation}
-                              </p>
-
-                              {activePreset && (
-                                <div className="snippet-box">
-                                  <div className="snippet-header">
-                                    <div className="stack-tabs no-print">
-                                      {presets.map((preset) => (
-                                        <button
-                                          type="button"
-                                          key={preset.id}
-                                          className={`stack-tab ${
-                                            activePreset.id === preset.id
-                                              ? "active"
-                                              : ""
-                                          }`}
-                                          onClick={() =>
-                                            setActiveStackTab((prev) => ({
-                                              ...prev,
-                                              [fKey]: preset.id,
-                                            }))
-                                          }
-                                        >
-                                          {preset.label}
-                                        </button>
-                                      ))}
-                                    </div>
-
-                                    <button
-                                      type="button"
-                                      className="copy-snippet-btn no-print"
-                                      onClick={() =>
-                                        copySnippet(fKey, activePreset.code)
-                                      }
-                                    >
-                                      {copiedId === fKey ? "COPIED ✓" : "COPY"}
-                                    </button>
-                                  </div>
-                                  <pre>
-                                    <code>{activePreset.code}</code>
-                                  </pre>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-
-                          {telemetryObj && (
-                            <div className="telemetry-drawer">
-                              <button
-                                type="button"
-                                className="telemetry-toggle no-print"
-                                onClick={() => toggleTelemetry(fKey)}
-                              >
-                                {isExpanded
-                                  ? "[ - ] HIDE RAW TELEMETRY"
-                                  : "[ + ] VIEW RAW TELEMETRY"}
-                              </button>
-
-                              {isExpanded && (
-                                <pre className="telemetry-json">
-                                  {JSON.stringify(telemetryObj, null, 2)}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </>
+                {filteredFindings.length === 0 ? (
+                  <div className="empty-state-box">
+                    No findings match the current filter criteria.
+                  </div>
+                ) : (
+                  <div className="findings-list">
+                    {filteredFindings.map((finding) => (
+                      <FindingCard
+                        key={finding.id}
+                        finding={finding}
+                        highlighted={highlightedFindingId === finding.id}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
 
-            {/* RESULTS FOOTER */}
-            <div className="assessment-footer">
-              <span>ASSESSMENT COMPLETE</span>
-              <div className="footer-line"></div>
-              <span>{scanResult.findings.length} SECURITY CHECKS</span>
-              <div className="footer-line"></div>
-              <span>SEC//SCAN v4.0</span>
-            </div>
+            {/* TAB 2: COMPOUND ATTACK CHAINS */}
+            {activeTab === "chains" && (
+              <div className="tab-panel">
+                <AttackChainsView
+                  chains={chains}
+                  findings={scanResult.findings}
+                  onJumpToFinding={jumpToFinding}
+                />
+              </div>
+            )}
+
+            {/* TAB 3: TOPOLOGY & SUPPLY CHAIN */}
+            {activeTab === "topology" && (
+              <div className="tab-panel">
+                <AttackSurfaceMap scanResult={scanResult} defaultOpen={true} />
+                <SupplyChainPanel supplyChain={scanResult.supply_chain} />
+              </div>
+            )}
+
+            {/* TAB 4: REDIRECT WATERFALL */}
+            {activeTab === "waterfall" && (
+              <div className="tab-panel">
+                <div className="tactical-panel">
+                  <div className="panel-header">
+                    <span>HTTP ➔ HTTPS REDIRECT WATERFALL</span>
+                    <span className="panel-id">
+                      {waterfallHops.length} HOP(S) OBSERVED
+                    </span>
+                  </div>
+
+                  {waterfallHops.length === 0 ? (
+                    <div className="empty-state-box">
+                      No redirect hop telemetry captured for this domain.
+                    </div>
+                  ) : (
+                    <div className="waterfall-chain">
+                      {waterfallHops.map((hop, idx) => {
+                        const code = Number(hop.status);
+                        const hopTone =
+                          code === 301 || code === 308 || code === 200
+                            ? "hop-ok"
+                            : code === 302 || code === 307
+                              ? "hop-warn"
+                              : "hop-crit";
+                        return (
+                          <div className="waterfall-step" key={`${hop.url}-${idx}`}>
+                            <div className={`waterfall-node ${hopTone}`}>
+                              <div className="hop-top">
+                                <span className={`hop-status ${hopTone}`}>
+                                  {hop.status || "—"}
+                                </span>
+                                <span className="hop-latency mono">
+                                  {hop.elapsed_ms !== undefined
+                                    ? `${hop.elapsed_ms}ms`
+                                    : "—"}
+                                </span>
+                              </div>
+                              <div className="hop-url mono" title={hop.url}>
+                                {hop.url}
+                              </div>
+                            </div>
+                            {idx < waterfallHops.length - 1 && (
+                              <span className="waterfall-arrow" aria-hidden="true">
+                                ➔
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB 5: COMPARE DOMAINS */}
+            {activeTab === "compare" && (
+              <div className="tab-panel">
+                {compareCandidates.length === 0 ? (
+                  <div className="tactical-panel empty-compare-card">
+                    <h3>Compare With Another Domain</h3>
+                    <p>
+                      Scan at least one more domain in this browser session to
+                      unlock side-by-side posture and check diffing.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={handleNewScan}
+                    >
+                      Scan Another Domain →
+                    </button>
+                  </div>
+                ) : (
+                  <div>
+                    <div className="compare-selector-bar">
+                      <span className="compare-label">Comparing against:</span>
+                      <select
+                        className="cat-select"
+                        value={secondaryCompareReport?.domain || ""}
+                        onChange={(e) =>
+                          setCompareSecondaryDomain(e.target.value)
+                        }
+                      >
+                        {compareCandidates.map((cand) => (
+                          <option key={cand.domain} value={cand.domain}>
+                            {cand.domain} (Score {cand.score})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <CompareView
+                      items={[scanResult, secondaryCompareReport]}
+                      onBack={() => setActiveTab("findings")}
+                      onOpenReport={(report) => {
+                        setScanResult(report);
+                        setDomain(report.domain);
+                        setActiveTab("findings");
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         )}
       </main>
 
-      {/* FOOTER */}
-      <footer>
-        <div className="footer-content">
-          <span>SEC//SCAN</span>
-          <span>PASSIVE WEBSITE SECURITY ASSESSMENT</span>
-          <span>v4.0</span>
-        </div>
-      </footer>
-
+      {/* Modals & Command Palette */}
       <CommandPalette
         isOpen={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         history={history}
         hasResult={Boolean(scanResult)}
-        onRunScan={(target) => {
-          setDomain(target);
-          if (TURNSTILE_SITE_KEY && !turnstileToken) {
-            setScanResult(null);
-            setCompareMode(false);
-            setError("COMPLETE TURNSTILE VERIFICATION TO SCAN");
+        onRunScan={(d) => {
+          setDomain(d);
+          if (!TURNSTILE_SITE_KEY || turnstileToken) {
+            runScan(d, false);
           } else {
-            runDomainScan(target, false);
+            setScanResult(null);
+            setError(
+              "Verify Turnstile challenge below to initiate this quick scan."
+            );
           }
         }}
         onSelectHistory={(item) => {
+          setScanResult(item);
           setDomain(item.domain);
-          finalizeResult(item);
+          setActiveTab("findings");
         }}
-        onNewScan={resetScan}
-        onOpenCompare={() => {
-          if (history.length >= 2) {
-            setCompareSelection([history[0], history[1]]);
-            setCompareMode(true);
-          }
-        }}
+        onNewScan={handleNewScan}
+        onOpenCompare={() => setActiveTab("compare")}
         onFilterSeverity={(sev) => {
           setActiveTab("findings");
           setSeverityFilter(sev);
@@ -1724,27 +1623,25 @@ function App() {
         onSwitchTab={(tab) => setActiveTab(tab)}
       />
 
+      <VerifyReportModal
+        isOpen={verifyOpen}
+        onClose={() => setVerifyOpen(false)}
+        apiUrl={API_URL}
+      />
+
       <BadgeModal
-        isOpen={badgeModalOpen}
-        onClose={() => setBadgeModalOpen(false)}
+        isOpen={badgeOpen}
+        onClose={() => setBadgeOpen(false)}
         domain={scanResult?.domain}
         apiUrl={API_URL}
       />
 
       <CiGateModal
-        isOpen={ciModalOpen}
-        onClose={() => setCiModalOpen(false)}
+        isOpen={ciGateOpen}
+        onClose={() => setCiGateOpen(false)}
         domain={scanResult?.domain}
-        apiUrl={API_URL}
-      />
-
-      <VerifyReportModal
-        isOpen={verifyModalOpen}
-        onClose={() => setVerifyModalOpen(false)}
         apiUrl={API_URL}
       />
     </div>
   );
 }
-
-export default App;

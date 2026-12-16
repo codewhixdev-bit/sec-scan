@@ -8,15 +8,15 @@ export default function ComplianceStrip({
   if (!frameworks.length) return null;
 
   return (
-    <div className="compliance-strip">
-      <div className="panel-header" style={{ marginBottom: 14, paddingBottom: 12 }}>
-        <span>COMPLIANCE READINESS MATRIX</span>
-        <span className="panel-id">
-          {activeFramework ? "FILTER ACTIVE (CLICK TO CLEAR)" : "CLICK TO FILTER FINDINGS"}
+    <div className="bento-card bento-compliance">
+      <div className="bento-card-head">
+        <span className="bento-card-title">COMPLIANCE READINESS</span>
+        <span className="bento-card-hint">
+          {activeFramework ? "ACTIVE FILTER" : "CLICK TO FILTER"}
         </span>
       </div>
 
-      <div className="compliance-grid">
+      <div className="compliance-stack">
         {frameworks.map((fw) => {
           const isActive = activeFramework === fw.id;
           const tone =
@@ -25,12 +25,13 @@ export default function ComplianceStrip({
             <button
               type="button"
               key={fw.id}
-              className={`compliance-card ${tone} ${isActive ? "active" : ""}`}
+              className={`compliance-row ${tone} ${isActive ? "active" : ""}`}
               onClick={() => onSelectFramework(isActive ? null : fw.id)}
+              title={`Filter findings mapped to ${fw.label}`}
             >
               <div className="comp-top">
-                <span>{fw.label}</span>
-                <strong>{fw.percentage}%</strong>
+                <span className="comp-label">{fw.label}</span>
+                <strong className="comp-pct">{fw.percentage}%</strong>
               </div>
               <div className="cat-bar">
                 <div
@@ -40,7 +41,7 @@ export default function ComplianceStrip({
               </div>
               <div className="comp-meta">
                 <span>
-                  {fw.passed}/{fw.total} CONTROLS PASS
+                  {fw.passed}/{fw.total} CONTROLS
                 </span>
                 <span>{fw.failed} GAPS</span>
               </div>
